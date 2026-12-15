@@ -20,10 +20,23 @@ import {
   LANGUAGES,
   engineByID,
   engineKeys,
+  glossarySupport,
   missingKeys,
   testEngine,
   textOf,
 } from "./refract/engines";
+import {
+  addTerm,
+  findTerm,
+  glossaryTerms,
+  loadGlossary,
+  onGlossaryChange,
+  removeTerm,
+  termProblem,
+  updateTerm,
+  type Term,
+} from "./refract/glossary";
+import { exportGlossaryFile, importGlossaryFile } from "./refract/glossaryUI";
 import { errorText } from "../utils/http";
 import { knownRankFields } from "./spectrum/ranks";
 import { LABEL_NAMES } from "./spectrum/graph";
@@ -86,6 +99,36 @@ const TABS: Array<[string, string]> = [
   ["library", bi("Library", "文库")],
   ["lab", bi("Lab", "实验室")],
 ];
+
+/** A tab, and optionally a section in it, to show when the settings open. */
+let pending: { tab: string; anchor?: string } | null = null;
+
+/** Open the settings at one tab, e.g. from the reader's "Glossary…". */
+export function openSettingsAt(tab: string, anchor?: string) {
+  pending = { tab, anchor };
+  const open = addon.data.prefs?.window;
+  try {
+    (Zotero.Utilities.Internal as any).openPreferences(addon.data.prefsPaneID);
+  } catch (e) {
+    Zotero.debug(`[Prism] could not open the settings: ${e}`);
+  }
+  // A settings window already showing the pane does not load it again.
+  try {
+    if (open && !open.closed && open.document.getElementById("prism-tabs")) {
+      open.setTimeout(() => showPending(open.document), 100);
+    }
+  } catch {
+    /* the window has gone */
+  }
+}
+
+function showPending(doc: Document) {
+  const target = pending;
+  if (!target) return;
+  pending = null;
+  (doc.querySelector(`#prism-tabs [data-tab="${target.tab}"]`) as HTMLElement | null)?.click();
+  if (target.anchor) doc.getElementById(target.anchor)?.scrollIntoView({ block: "start" });
+}
 
 export function onPrefsLoad(win: Window) {
   addon.data.prefs = { window: win };
@@ -176,8 +219,10 @@ export function onPrefsLoad(win: Window) {
 
   wireAI(win, doc, $);
   wireTranslate(win, doc, $);
+  void wireGlossary(win, doc, $);
   wireLibrary(win, doc, $);
   wireLab(win, doc, $);
+  showPending(doc);
 }
 
 /**
@@ -713,6 +758,221 @@ function wireTranslate(win: Window, doc: Document, $: Getter) {
   });
   renderKeys();
   engineList?.addEventListener("command", () => win.setTimeout(renderKeys, 60));
+}
+
+/**
+ * The glossary manager: an entry row, then every entry as editable fields,
+ * saved as each field is left. Changes made elsewhere — from the reader —
+ * redraw the list; its own do not, so that moving between fields keeps focus.
+ */
+async function wireGlossary(win: Window, doc: Document, $: Getter) {
+  const list = $("prism-glossary-list");
+  const addBox = $("prism-glossary-add");
+  const search = $<HTMLInputElement>("prism-glossary-search");
+  const status = $("prism-glossary-status");
+  const support = $("prism-glossary-support");
+  if (!list || !addBox) return;
+  await loadGlossary();
+
+  const say = (text: string, color = "") => {
+    if (!status) return;
+    status.textContent = text;
+    status.style.color = color;
+  };
+  const problemText = (problem: string) =>
+    problem === "duplicate"
+      ? bi("Another entry already has this term.", "已有其他条目使用该术语。")
+      : problem === "long"
+        ? bi("Too long for a term.", "内容过长，不宜作为术语。")
+        : bi("Term and rendering cannot be empty.", "术语和译法均不能为空。");
+
+  /** Mutations made here, which need no redraw. */
+  let quiet = false;
+  const quietly = <T>(run: () => T): T => {
+    quiet = true;
+    try {
+      return run();
+    } finally {
+      quiet = false;
+    }
+  };
+
+  const input = (value: string, placeholder: string, flex: string) => {
+    const node = el(doc, "input", {
+      attrs: { type: "text", placeholder, spellcheck: "false" },
+      style: `flex:${flex};min-width:0`,
+    }) as HTMLInputElement;
+    node.value = value;
+    return node;
+  };
+
+  /* the entry row */
+  const newSource = input("", bi("Term", "术语（原文）"), "2");
+  const newTarget = input("", bi("Rendering", "译法"), "2");
+  const newNote = input("", bi("Note (optional)", "备注（可选）"), "1.4");
+  const addButton = el(doc, "button", { class: "prism-btn prism-btn-primary", text: bi("Add", "添加") });
+  addBox.replaceChildren(newSource, newTarget, newNote, addButton);
+  const add = () => {
+    const entry = { source: newSource.value, target: newTarget.value, note: newNote.value };
+    const problem = termProblem(entry);
+    if (problem) {
+      say(problemText(problem), "#d64d4d");
+      return;
+    }
+    const existing = findTerm(entry.source);
+    quietly(() => addTerm(entry));
+    say(
+      existing
+        ? bi(`Updated the rendering of "${existing.source}".`, `已更新「${existing.source}」的译法。`)
+        : bi(`Added "${entry.source.trim()}".`, `已添加「${entry.source.trim()}」。`),
+      "#5fb236",
+    );
+    newSource.value = newTarget.value = newNote.value = "";
+    render();
+    newSource.focus();
+  };
+  addButton.addEventListener("click", add);
+  for (const field of [newSource, newTarget, newNote]) {
+    field.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        add();
+      }
+    });
+  }
+
+  /* the list */
+  const LIMIT = 300;
+  const count = el(doc, "div", { class: "prism-stat-label" });
+  list.before(count);
+
+  const row = (term: Term) => {
+    const source = input(term.source, bi("Term", "术语"), "2");
+    const target = input(term.target, bi("Rendering", "译法"), "2");
+    const note = input(term.note || "", bi("Note", "备注"), "1.4");
+    const save = () => {
+      const problem = quietly(() =>
+        updateTerm(term.id, { source: source.value, target: target.value, note: note.value }),
+      );
+      if (problem) {
+        const stored = glossaryTerms().find((entry) => entry.id === term.id) || term;
+        source.value = stored.source;
+        target.value = stored.target;
+        note.value = stored.note || "";
+        say(problemText(problem), "#d64d4d");
+      } else {
+        say("");
+      }
+    };
+    for (const field of [source, target, note]) field.addEventListener("change", save);
+    const remove = el(doc, "span", {
+      class: "prism-glossary-remove",
+      text: "✕",
+      title: bi("Delete", "删除"),
+      on: {
+        click: () => {
+          quietly(() => removeTerm(term.id));
+          say(bi(`Deleted "${term.source}".`, `已删除「${term.source}」。`));
+          render();
+        },
+      },
+    });
+    return el(doc, "div", { class: "prism-glossary-row" }, source, target, note, remove);
+  };
+
+  const render = () => {
+    clear(list);
+    const all = glossaryTerms();
+    const query = (search?.value || "").trim().toLowerCase();
+    const shown = query
+      ? all.filter((term) =>
+          [term.source, term.target, term.note || ""].some((value) => value.toLowerCase().includes(query)),
+        )
+      : all;
+    for (const term of shown.slice(0, LIMIT)) list.append(row(term));
+    if (!all.length) {
+      list.append(
+        el(doc, "div", {
+          class: "prism-stat-label",
+          text: bi("No entries yet.", "暂无术语。"),
+        }),
+      );
+    }
+    count.textContent = [
+      bi(`${all.length} entries`, `共 ${all.length} 条`),
+      query ? bi(`${shown.length} match`, `匹配 ${shown.length} 条`) : "",
+      shown.length > LIMIT ? bi(`showing the first ${LIMIT}; search to narrow`, `仅显示前 ${LIMIT} 条，可搜索缩小范围`) : "",
+    ]
+      .filter(Boolean)
+      .join(bi(" · ", "，"));
+  };
+  search?.addEventListener("input", render);
+  render();
+
+  const unsubscribe = onGlossaryChange(() => {
+    if (!quiet) render();
+  });
+  win.addEventListener("unload", () => unsubscribe(), { once: true });
+
+  $("prism-glossary-import")?.addEventListener("click", async () => {
+    try {
+      const message = await importGlossaryFile(win);
+      if (message) say(message, "#5fb236");
+    } catch (e) {
+      say(`${bi("Import failed: ", "导入失败：")}${errorText(e)}`, "#d64d4d");
+    }
+  });
+  $("prism-glossary-export")?.addEventListener("click", async () => {
+    try {
+      const message = await exportGlossaryFile(win);
+      if (message) say(message, "#5fb236");
+    } catch (e) {
+      say(`${bi("Export failed: ", "导出失败：")}${errorText(e)}`, "#d64d4d");
+    }
+  });
+
+  /* how the selected engine applies the glossary */
+  const describe = () => {
+    if (!support) return;
+    const id = getPref<string>("refract.engine", "google");
+    const name = engineByID(id).label;
+    let text: string;
+    if (!getPref<boolean>("refract.glossary", true)) {
+      text = bi("The glossary is switched off.", "术语库已停用。");
+    } else if (glossarySupport(id) === "prompt") {
+      text = bi(
+        `${name}: the terms found in each paragraph are sent with it, and the model applies them in context.`,
+        `当前引擎「${name}」：段落中出现的术语及译法随请求发送，由模型结合上下文使用。`,
+      );
+    } else if (id === "deepl") {
+      text = bi(
+        "DeepL: the glossary is kept as a glossary on your DeepL account and used with each request. With the source language on Detect, it applies to English text only; otherwise it is handled as for an engine without glossary support.",
+        "当前引擎「DeepL」：术语库同步为 DeepL 账户中的术语表，随请求使用。源语言为「自动检测」时仅对英文原文生效，其余情况按不支持术语的引擎处理。",
+      );
+    } else if (glossarySupport(id) === "native") {
+      text = bi(
+        `${name}: the renderings are sent as dynamic-dictionary markup around each term.`,
+        `当前引擎「${name}」：以动态词典标记随请求发送指定译法。`,
+      );
+    } else if (getPref<boolean>("refract.glossaryReplace", true)) {
+      text = bi(
+        `${name} takes no glossary: terms are replaced with their renderings in the text before it is sent.`,
+        `当前引擎「${name}」不支持术语约束：发送前将原文中的术语替换为指定译法。`,
+      );
+    } else {
+      text = bi(
+        `${name} takes no glossary, so the glossary does not apply to it.`,
+        `当前引擎「${name}」不支持术语约束，术语库对其不生效。`,
+      );
+    }
+    support.textContent = text;
+  };
+  describe();
+  const later = () => win.setTimeout(describe, 60);
+  $("prism-engine")?.addEventListener("command", later);
+  for (const key of ["refract.glossary", "refract.glossaryReplace"]) {
+    doc.querySelector(`[preference="${key}"]`)?.addEventListener("command", later);
+  }
 }
 
 function wireLibrary(win: Window, doc: Document, $: Getter) {

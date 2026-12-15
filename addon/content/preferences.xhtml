@@ -174,8 +174,28 @@
 
       <groupbox id="prism-glossary">
         <html:h2 data-zh="术语库">Glossary</html:h2>
+        <html:div class="prism-stat-label" data-lang="en">
+          Fixed renderings for terms, used by every translation: full text, selections,
+          annotations and abstracts. Add terms here; in the reader, from the selection
+          popup or the right-click menu ("Add to glossary"); or with "Extract terms (AI)"
+          in the reader's Prism menu. After a change, "Update for glossary" in that menu
+          translates again only the paragraphs it affects, keeping edits made by hand.
+        </html:div>
+        <html:div class="prism-stat-label" data-lang="zh" hidden="true">
+          为术语指定固定译法，适用于全文翻译、划词翻译、标注翻译与摘要翻译。可在此处添加；也可在阅读器中选中文字，通过弹窗或右键菜单「加入术语库」添加，或使用棱镜菜单中的「AI 提取术语」。术语库变更后，棱镜菜单中的「按术语库更新译文」仅重新翻译受影响的段落，手动修改的译文保持不变。
+        </html:div>
         <checkbox preference="refract.glossary" label="Apply the glossary when translating" data-zh-label="翻译时使用术语库" />
         <checkbox preference="refract.glossaryReplace" label="For engines without glossary support, replace terms with their renderings before sending" data-zh-label="对不支持术语的引擎，发送前将原文中的术语替换为指定译法" />
+        <html:div id="prism-glossary-support" class="prism-stat-label"></html:div>
+        <hbox id="prism-glossary-add" align="center"></hbox>
+        <hbox align="center">
+          <html:input type="search" id="prism-glossary-search" style="flex:1"
+            placeholder="Search terms and renderings" data-zh-placeholder="搜索术语或译法" />
+          <html:button id="prism-glossary-import" class="prism-btn" data-zh="导入…">Import…</html:button>
+          <html:button id="prism-glossary-export" class="prism-btn" data-zh="导出…">Export…</html:button>
+        </hbox>
+        <html:div id="prism-glossary-list" class="prism-glossary-list"></html:div>
+        <html:div id="prism-glossary-status" class="prism-stat-label"></html:div>
       </groupbox>
 
       <groupbox>

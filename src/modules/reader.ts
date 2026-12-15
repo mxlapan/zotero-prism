@@ -18,6 +18,7 @@ import {
   copyBlock,
   editBlock,
   editedCount,
+  glossaryStale,
   hasOverlay,
   isComparing,
   isShowingOriginal,
@@ -26,7 +27,9 @@ import {
   toggleOriginal,
   translateReader,
   translateToNote,
+  updateForGlossary,
 } from "./refract/fulltext";
+import { extractTerms, openTermCard, TERM_MAX } from "./refract/glossaryUI";
 import { createAnnotation } from "./lens/apps";
 import { ANNOTATION_POPUP_CSS, watchAnnotationPopups } from "./annotationPopup";
 
@@ -259,7 +262,32 @@ function onSelectionPopup(event: any) {
     }),
   );
 
+  // A term, not a passage: a long selection is not offered.
+  if (refractOn() && text.trim().length <= TERM_MAX) {
+    row.append(
+      el(doc, "button", {
+        text: bi("Add term", "加入术语库"),
+        on: {
+          click: () => {
+            const host = hostWindow(reader);
+            const popup = (row.closest(".selection-popup") as Element | null) || row;
+            void openTermCard({ reader, source: text, near: rectIn(host, popup) });
+          },
+        },
+      }),
+    );
+  }
+
   append(row);
+}
+
+/** The text selected in the reader, as its selection popup holds it. */
+function selectedText(reader: any): string {
+  try {
+    return String(ztoolkit.Reader.getSelectedText(reader) || "").trim();
+  } catch {
+    return "";
+  }
 }
 
 /** A plain copy of what the reader hands over, or null. */
@@ -514,19 +542,34 @@ function toolbarRows(reader: any): MenuRow[] {
           );
         },
       },
+      {
+        // Only the paragraphs whose glossary entries have changed since they
+        // were translated; the count is how many that is.
+        label: bi("Update for glossary", "按术语库更新译文"),
+        hint: String(glossaryStale(reader) || ""),
+        run: () => void updateForGlossary(reader).catch((e: any) => Zotero.debug(`[Prism] ${e}`)),
+      },
       { label: bi("Remove translation", "移除翻译"), run: () => removeTranslation(reader) },
     );
   }
   if (refractOn()) {
-    rows.push("sep", {
-      label: bi("Bilingual note", "生成双语对照笔记"),
-      hint: "md",
-      run: async () => {
-        const attachment = getItem(reader.itemID);
-        const item = toRegularItem(attachment);
-        if (item && attachment) await translateToNote(item, attachment, reader);
+    rows.push(
+      "sep",
+      {
+        label: bi("Bilingual note", "生成双语对照笔记"),
+        hint: "md",
+        run: async () => {
+          const attachment = getItem(reader.itemID);
+          const item = toRegularItem(attachment);
+          if (item && attachment) await translateToNote(item, attachment, reader);
+        },
       },
-    });
+      { label: bi("Extract terms (AI)", "AI 提取术语"), run: () => void extractTerms(reader) },
+      {
+        label: bi("Glossary…", "术语库…"),
+        run: () => void import("./prefsPane").then((mod) => mod.openSettingsAt("translate", "prism-glossary")),
+      },
+    );
   }
   rows.push(
     "sep",
@@ -811,6 +854,13 @@ async function translateAnnotations(reader: any, keys: string[]) {
 
 function onViewMenu(event: any) {
   const { reader, append } = event;
+  const selected = refractOn() ? selectedText(reader) : "";
+  if (selected && selected.length <= TERM_MAX) {
+    append({
+      label: bi("Prism: add to glossary", "棱镜：加入术语库"),
+      onCommand: () => void openTermCard({ reader, source: selected }),
+    });
+  }
   const block = contextBlock(reader);
   if (block) {
     append({
