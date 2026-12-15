@@ -83,6 +83,8 @@ pref("refract.layoutServiceType", "pdf2zh");
 pref("refract.layoutServiceKey", "");
 pref("refract.cacheEnabled", true);
 pref("refract.restoreTranslation", true);
+pref("refract.glossary", true);
+pref("refract.glossaryReplace", true);
 
 // ---------------------------------------------------------------- beam (new features)
 pref("beam.rhythmGoalMinutes", 45);

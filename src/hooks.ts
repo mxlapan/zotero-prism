@@ -23,6 +23,7 @@ import { initCitations } from "./modules/spectrum/citations";
 import { initRanks } from "./modules/spectrum/ranks";
 import { loadColorNames } from "./modules/spectrum/colors";
 import { loadCache } from "./modules/refract/engines";
+import { loadGlossary } from "./modules/refract/glossary";
 import { registerBridge, unregisterBridge } from "./modules/lens/bridge";
 import { initReview, enrol, flushReview } from "./modules/beam/review";
 import { initGapRadar } from "./modules/beam/gapRadar";
@@ -49,6 +50,7 @@ async function onStartup() {
     initCitations(),
     initRanks(),
     loadCache(),
+    loadGlossary(),
     initReview(),
     initGapRadar(),
   ]);

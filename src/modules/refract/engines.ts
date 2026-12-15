@@ -8,16 +8,27 @@
 
 import { getJSONPref, getPref } from "../../utils/prefs";
 import { bi } from "../../utils/locale";
-import { request, errorText } from "../../utils/http";
+import { request, errorText, HTTPError } from "../../utils/http";
 import { chat } from "../lens/provider";
 import { hash, splitSentences } from "../../utils/text";
 import { aliyunSignature, amzDate, sha256Hex, signV4 } from "./signing";
 import { JSONStore } from "../../utils/store";
+import {
+  activeTerms,
+  findTerms,
+  glossaryReplaceOn,
+  replaceTerms,
+  termSignature,
+  termsIn,
+  type Term,
+} from "./glossary";
 
 export interface EngineContext {
   from: string;
   to: string;
   keys: Record<string, string>;
+  /** glossary entries that occur in the texts of this call */
+  terms?: Term[];
 }
 
 /** English and Chinese, picked by `bi` at the point of display. */
@@ -52,6 +63,13 @@ export interface Engine {
   help?: { text: Text; url?: string };
   /** how many strings one call can take */
   batch: number;
+  /**
+   * How the engine takes glossary entries from `ctx.terms`: in the request
+   * the model reads ("prompt") or through the service's own mechanism
+   * ("native"). An engine without it gets the terms replaced in the source
+   * text instead, when that is switched on.
+   */
+  terms?: "prompt" | "native";
   translate: (texts: string[], ctx: EngineContext) => Promise<string[]>;
 }
 
@@ -80,18 +98,23 @@ export async function loadCache() {
   }
 }
 
-function cacheKey(engine: string, to: string, text: string) {
-  return `${engine}:${to}:${hash(text)}`;
+/**
+ * `terms` identifies the glossary entries the translation was made with, so
+ * a changed rendering is not answered from the cache. Text without terms
+ * keeps the key it had before the glossary existed.
+ */
+export function cacheKey(engine: string, to: string, text: string, terms = "") {
+  return `${engine}:${to}:${hash(text)}${terms ? `:${terms}` : ""}`;
 }
 
-function readCache(engine: string, to: string, text: string): string | undefined {
+function readCache(engine: string, to: string, text: string, terms = ""): string | undefined {
   if (!getPref<boolean>("refract.cacheEnabled", true)) return undefined;
-  return addon.data.refract.cache.get(cacheKey(engine, to, text));
+  return addon.data.refract.cache.get(cacheKey(engine, to, text, terms));
 }
 
-function writeCache(engine: string, to: string, text: string, value: string) {
+function writeCache(engine: string, to: string, text: string, value: string, terms = "") {
   if (!getPref<boolean>("refract.cacheEnabled", true)) return;
-  const key = cacheKey(engine, to, text);
+  const key = cacheKey(engine, to, text, terms);
   addon.data.refract.cache.set(key, value);
   const data = cacheStore.get();
   data[key] = value;
@@ -233,6 +256,181 @@ function rejoin(pieces: string[], to: string): string {
   return pieces.join(/^(zh|ja)/i.test(to) ? "" : " ");
 }
 
+/* ----------------------------------------------------------------- glossary */
+
+/** The glossary as an instruction for a chat model. */
+export function glossaryInstruction(terms?: Term[]): string {
+  if (!terms?.length) return "";
+  const lines = terms.map(
+    (term) => `- ${term.source} → ${term.target}${term.note ? ` (${term.note})` : ""}`,
+  );
+  return (
+    "\n\nGlossary: wherever one of these terms occurs, render it as given, adapting only grammar and inflection to the sentence:\n" +
+    lines.join("\n")
+  );
+}
+
+/**
+ * Microsoft Translator's dynamic dictionary markup around every term. A
+ * rendering with a quote, an ampersand or an angle bracket cannot go in the
+ * attribute, and its term is left as it is.
+ */
+export function markDictionary(text: string, terms: Term[]): string {
+  const matches = findTerms(text, terms).filter((match) => !/["<>&]/.test(match.term.target));
+  if (!matches.length) return text;
+  let out = "";
+  let at = 0;
+  for (const match of matches) {
+    out +=
+      text.slice(at, match.start) +
+      `<mstrans:dictionary translation="${match.term.target}">${text.slice(match.start, match.end)}</mstrans:dictionary>`;
+    at = match.end;
+  }
+  return out + text.slice(at);
+}
+
+/**
+ * Whether a batch reads as English: Latin letters only, and enough of the
+ * commonest function words. A DeepL glossary needs the source language named,
+ * and with source detection on, English is the one case worth guessing.
+ */
+export function looksEnglish(texts: string[]): boolean {
+  const sample = texts.join(" ").slice(0, 4000);
+  const letters = sample.match(/\p{L}/gu)?.length || 0;
+  const ascii = sample.match(/[A-Za-z]/g)?.length || 0;
+  if (!letters || ascii / letters < 0.98) return false;
+  const words = sample.match(/[A-Za-z]+/g) || [];
+  const english = words.filter((word) => ENGLISH_WORDS.test(word)).length;
+  const other = words.filter((word) => OTHER_WORDS.test(word)).length;
+  if (other > english) return false;
+  // A term or a short phrase has no function words to go by; it is taken
+  // for English unless it has another language's.
+  if (words.length < 8) return other === 0;
+  // About a quarter of running English is these words; German or Dutch
+  // written in plain ASCII shares only "in" and the like.
+  return english >= words.length * 0.15;
+}
+
+const ENGLISH_WORDS = /^(the|of|and|in|to|is|are|was|were|with|for|that|this|by|from|on|as|we|be)$/i;
+/** Function words of German, French, Spanish, Dutch and Italian that English does not use. */
+const OTHER_WORDS =
+  /^(der|die|das|und|ist|wurde|wurden|im|mit|von|zu|den|dem|des|nicht|ein|eine|le|la|les|et|du|est|une|sont|pour|dans|el|los|las|y|del|es|por|para|con|het|een|van|il|di|che|della|sono)$/i;
+
+interface DeepLGlossary {
+  id: string;
+  source: string;
+  target: string;
+  /** account and language pair, the key it is stored under */
+  slot: string;
+}
+
+/** What Prism names its glossaries on a DeepL account, to tell them from the user's own. */
+const DEEPL_GLOSSARY_NAME = "Zotero Prism";
+/** The glossary created on each DeepL account, per language pair. */
+const deeplGlossaries = new JSONStore<Record<string, { sig: string; id: string }>>("deepl-glossaries", {});
+/** Account and language pairs DeepL refused a glossary for, this session. */
+const deeplRefused = new Set<string>();
+
+/**
+ * The DeepL glossary holding the current glossary, created on the account
+ * when there is none or the entries have changed since. The whole glossary
+ * goes into one DeepL glossary so that it changes only when the entries do.
+ * Null when one cannot be used: the source language is unknown, DeepL has
+ * refused this language pair, or the request failed.
+ */
+async function deeplGlossary(
+  host: string,
+  key: string,
+  ctx: EngineContext,
+  texts: string[],
+): Promise<DeepLGlossary | null> {
+  const source =
+    ctx.from !== "auto" ? langFor("deepl", ctx.from).toLowerCase() : looksEnglish(texts) ? "en" : "";
+  const target = langFor("deepl", ctx.to).toLowerCase();
+  if (!source || !target || source === target) return null;
+  const slot = `${hash(key)}:${source}>${target}`;
+  if (deeplRefused.has(slot)) return null;
+
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const term of activeTerms()) {
+    if (seen.has(term.source)) continue;
+    seen.add(term.source);
+    lines.push(`${term.source}\t${term.target}`);
+  }
+  if (!lines.length) return null;
+  const entries = lines.join("\n");
+  const sig = hash(`${source}>${target}\n${entries}`);
+  const saved = (await deeplGlossaries.load())[slot];
+  if (saved?.sig === sig) return { id: saved.id, source, target, slot };
+
+  const auth = { Authorization: `DeepL-Auth-Key ${key}` };
+  const remove = (id: string) =>
+    request("DELETE", `${host}/v2/glossaries/${encodeURIComponent(id)}`, {
+      headers: auth,
+      timeout: 20000,
+    }).catch(() => undefined);
+  const create = () =>
+    request("POST", `${host}/v2/glossaries`, {
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: DEEPL_GLOSSARY_NAME,
+        source_lang: source,
+        target_lang: target,
+        entries,
+        entries_format: "tsv",
+      }),
+      timeout: 30000,
+    });
+  try {
+    // The superseded one goes first: DeepL API Free allows one glossary per
+    // account, so creating the new one beside it fails.
+    if (saved?.id) {
+      await remove(saved.id);
+      delete deeplGlossaries.get()[slot];
+    }
+    let reply: { text: string };
+    try {
+      reply = await create();
+    } catch (e) {
+      // "Too many glossaries". Ones left by an earlier installation, whose
+      // record of them is gone, still count; only Prism's own are removed.
+      if (!(e instanceof HTTPError && e.status === 456 && /glossar/i.test(e.body))) throw e;
+      const { text: listing } = await request("GET", `${host}/v2/glossaries`, { headers: auth, timeout: 20000 });
+      const ours = ((JSON.parse(listing)?.glossaries || []) as any[])
+        .filter((entry) => entry?.name === DEEPL_GLOSSARY_NAME)
+        .map((entry) => String(entry.glossary_id));
+      if (!ours.length) throw e;
+      for (const id of ours) await remove(id);
+      for (const [other, record] of Object.entries(deeplGlossaries.get())) {
+        if (ours.includes(record.id)) delete deeplGlossaries.get()[other];
+      }
+      reply = await create();
+    }
+    const id = String(JSON.parse(reply.text)?.glossary_id || "");
+    if (!id) throw new Error("DeepL returned no glossary_id");
+    deeplGlossaries.get()[slot] = { sig, id };
+    deeplGlossaries.schedule(500);
+    return { id, source, target, slot };
+  } catch (e) {
+    Zotero.debug(`[Prism] DeepL glossary not created: ${errorText(e)}`);
+    // A 4xx means the pair or the plan has no glossaries; asking again for
+    // every batch would cost a request each time to the same answer.
+    if (e instanceof HTTPError && e.status >= 400 && e.status < 500 && e.status !== 429) {
+      deeplRefused.add(slot);
+    }
+    return null;
+  }
+}
+
+/** A translation with the glossary was refused: 404 means it was deleted, 400 that the pair takes none. */
+function glossaryRejected(glossary: DeepLGlossary, status: number) {
+  Zotero.debug(`[Prism] DeepL refused glossary ${glossary.id} (HTTP ${status})`);
+  delete deeplGlossaries.get()[glossary.slot];
+  deeplGlossaries.schedule(500);
+  if (status === 400) deeplRefused.add(glossary.slot);
+}
+
 /* ------------------------------------------------------------------ engines */
 
 export const ENGINES: Engine[] = [
@@ -354,27 +552,56 @@ export const ENGINES: Engine[] = [
       url: "https://www.deepl.com/your-account/keys",
     },
     batch: 25,
+    terms: "native",
     async translate(texts, ctx) {
       const key = ctx.keys.authKey || "";
       const host = key.endsWith(":fx")
         ? "https://api-free.deepl.com"
         : "https://api.deepl.com";
-      const params = new URLSearchParams();
-      params.set("target_lang", deeplTarget(ctx.to));
-      if (ctx.from !== "auto") params.set("source_lang", langFor("deepl", ctx.from));
-      for (const text of texts) params.append("text", text);
-      const { text: body } = await request("POST", `${host}/v2/translate`, {
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          // DeepL stopped accepting `auth_key` in the body on 15 January 2026:
-          // every request sent that way gets a 403, however good the key, while
-          // other plugins using this header went on working with the same key.
-          Authorization: `DeepL-Auth-Key ${key}`,
-        },
-        body: params.toString(),
-        timeout: 40000,
-      });
-      return (JSON.parse(body).translations || []).map((t: any) => t.text);
+      const send = async (sources: string[], glossary: DeepLGlossary | null, source = "") => {
+        const params = new URLSearchParams();
+        if (glossary) {
+          // A glossary is tied to a language pair, so the source must be named.
+          params.set("source_lang", glossary.source.toUpperCase());
+          params.set("glossary_id", glossary.id);
+        } else if (source || ctx.from !== "auto") {
+          params.set("source_lang", source || langFor("deepl", ctx.from));
+        }
+        // A "zh" glossary serves ZH-HANS and ZH-HANT alike.
+        params.set("target_lang", deeplTarget(ctx.to));
+        for (const text of sources) params.append("text", text);
+        const { text: body } = await request("POST", `${host}/v2/translate`, {
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            // DeepL stopped accepting `auth_key` in the body on 15 January 2026:
+            // every request sent that way gets a 403, however good the key, while
+            // other plugins using this header went on working with the same key.
+            Authorization: `DeepL-Auth-Key ${key}`,
+          },
+          body: params.toString(),
+          timeout: 40000,
+        });
+        return (JSON.parse(body).translations || []).map((t: any) => t.text);
+      };
+      // Without a glossary the terms are replaced in the source, as for any
+      // engine that takes none — and the source language named, as there.
+      const withoutGlossary = () => {
+        if (!ctx.terms?.length || !glossaryReplaceOn()) return send(texts, null);
+        return send(
+          texts.map((text) => replaceTerms(text, ctx.terms!)),
+          null,
+          ctx.from === "auto" && looksEnglish(texts) ? "EN" : "",
+        );
+      };
+      const glossary = ctx.terms?.length ? await deeplGlossary(host, key, ctx, texts) : null;
+      if (!glossary) return withoutGlossary();
+      try {
+        return await send(texts, glossary);
+      } catch (e) {
+        if (!(e instanceof HTTPError) || ![400, 404].includes(e.status)) throw e;
+        glossaryRejected(glossary, e.status);
+        return withoutGlossary();
+      }
     },
   },
   {
@@ -407,20 +634,42 @@ export const ENGINES: Engine[] = [
       url: "https://learn.microsoft.com/azure/ai-services/translator/create-translator-resource",
     },
     batch: 25,
+    terms: "native",
     async translate(texts, ctx) {
       const url =
         `https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=${langFor("microsoft", ctx.to)}` +
         (ctx.from !== "auto" ? `&from=${langFor("microsoft", ctx.from)}` : "");
-      const { text: body } = await request("POST", url, {
-        headers: {
-          "Content-Type": "application/json",
-          "Ocp-Apim-Subscription-Key": ctx.keys.key || "",
-          "Ocp-Apim-Subscription-Region": ctx.keys.region || "global",
-        },
-        body: JSON.stringify(texts.map((text) => ({ Text: text }))),
-        timeout: 40000,
-      });
-      return JSON.parse(body).map((entry: any) => entry.translations?.[0]?.text || "");
+      const send = async (sources: string[]): Promise<string[]> => {
+        const { text: body } = await request("POST", url, {
+          headers: {
+            "Content-Type": "application/json",
+            "Ocp-Apim-Subscription-Key": ctx.keys.key || "",
+            "Ocp-Apim-Subscription-Region": ctx.keys.region || "global",
+          },
+          body: JSON.stringify(sources.map((text) => ({ Text: text }))),
+          timeout: 40000,
+        });
+        return JSON.parse(body).map((entry: any) => entry.translations?.[0]?.text || "");
+      };
+      if (!ctx.terms?.length) return send(texts);
+      // Dynamic dictionary: each term carries its rendering in the text itself.
+      const out = await send(texts.map((text) => markDictionary(text, ctx.terms!)));
+      // Markup that comes back means the service did not apply it to this
+      // text; it is sent again without, so no tag ends up in the translation.
+      const again = out
+        .map((text, index) => (/mstrans:dictionary/i.test(text) ? index : -1))
+        .filter((index) => index >= 0);
+      if (again.length) {
+        const redone = await send(
+          again.map((index) =>
+            glossaryReplaceOn() ? replaceTerms(texts[index], ctx.terms!) : texts[index],
+          ),
+        );
+        again.forEach((index, k) => {
+          out[index] = redone[k] ?? "";
+        });
+      }
+      return out;
     },
   },
   {
@@ -1076,6 +1325,7 @@ export const ENGINES: Engine[] = [
       ],
     },
     batch: 12,
+    terms: "prompt",
     async translate(texts, ctx) {
       const numbered = texts
         .map((text, index) => `<<${index + 1}>>\n${text}`)
@@ -1085,7 +1335,8 @@ export const ENGINES: Engine[] = [
           {
             role: "system",
             content:
-              "You are a scientific translator. Translate faithfully, keep terminology, symbols, numbers and citation markers untouched, and never add commentary.",
+              "You are a scientific translator. Translate faithfully, keep terminology, symbols, numbers and citation markers untouched, and never add commentary." +
+              glossaryInstruction(ctx.terms),
           },
           {
             role: "user",
@@ -1122,6 +1373,11 @@ export const ENGINES: Engine[] = [
 
 export function engineByID(id: string): Engine {
   return ENGINES.find((e) => e.id === id) || ENGINES[0];
+}
+
+/** How an engine applies the glossary, for the settings. */
+export function glossarySupport(id: string): "prompt" | "native" | "none" {
+  return engineByID(id).terms ?? "none";
 }
 
 export function engineKeys(id: string): Record<string, string> {
@@ -1201,8 +1457,11 @@ export async function translateBatch(
 
   const results: string[] = new Array(texts.length).fill("");
   let pending: Entry[] = [];
+  const glossary = activeTerms();
   texts.forEach((text, index) => {
-    if (text.trim()) pending.push({ index, text });
+    if (!text.trim()) return;
+    const terms = glossary.length ? termsIn(text, glossary) : [];
+    pending.push({ index, text, terms, sig: termSignature(terms) });
   });
 
   const total = texts.length;
@@ -1272,6 +1531,10 @@ export async function translateBatch(
 interface Entry {
   index: number;
   text: string;
+  /** the glossary entries that occur in `text` */
+  terms: Term[];
+  /** their signature, part of the cache key wherever they apply */
+  sig: string;
 }
 
 /** Engines that could not be reached, and until when they are left alone. */
@@ -1312,6 +1575,11 @@ async function runEngine(
   seen: { error?: unknown } = {},
 ): Promise<Entry[]> {
   if (!entries.length) return entries;
+  const engine = engineByID(engineID);
+  // The glossary shapes this engine's output if the engine takes it, or if
+  // the terms are replaced in the source for it; only then is it in the key.
+  const replace = !engine.terms && glossaryReplaceOn();
+  const sigOf = (entry: Entry) => (engine.terms || replace ? entry.sig : "");
 
   // The cache is keyed by the engine that produced each translation, so it is
   // read here, once per engine tried. Read only for the chosen engine, it
@@ -1320,7 +1588,7 @@ async function runEngine(
   // was translated over the network again on every run.
   const outstanding: Entry[] = [];
   for (const entry of entries) {
-    const cached = readCache(engineID, lang.to, entry.text);
+    const cached = readCache(engineID, lang.to, entry.text, sigOf(entry));
     if (cached !== undefined) results[entry.index] = cached;
     else outstanding.push(entry);
   }
@@ -1328,7 +1596,6 @@ async function runEngine(
   entries = outstanding;
   if (!entries.length || options.cacheOnly) return entries;
 
-  const engine = engineByID(engineID);
   const ctx: EngineContext = { ...lang, keys: engineKeys(engineID) };
 
   const groups: Entry[][] = [];
@@ -1347,15 +1614,28 @@ async function runEngine(
       if (options.shouldStop?.() || fatal) return;
       const group = groups[cursor++];
       try {
-        const translated = await engine.translate(
-          group.map((entry) => entry.text),
-          ctx,
+        const sent = group.map((entry) =>
+          replace && entry.terms.length ? replaceTerms(entry.text, entry.terms) : entry.text,
         );
+        // With renderings put into English text, detection can take it for
+        // the target language and send it back untranslated; the source is
+        // named instead.
+        const named =
+          replace && ctx.from === "auto" && sent.some((text, i) => text !== group[i].text) &&
+          looksEnglish(group.map((entry) => entry.text));
+        const translated = await engine.translate(sent, {
+          ...ctx,
+          from: named ? "en" : ctx.from,
+          terms: [...new Set(group.flatMap((entry) => entry.terms))],
+        });
         group.forEach((entry, i) => {
           const value = translated[i] ?? "";
-          if (value) {
+          // Text with terms replaced that comes back exactly as it went was
+          // not translated; it is neither cached nor kept.
+          const untouched = sent[i] !== entry.text && value.trim() === sent[i].trim();
+          if (value && !untouched) {
             results[entry.index] = value;
-            writeCache(engineID, lang.to, entry.text, value);
+            writeCache(engineID, lang.to, entry.text, value, sigOf(entry));
           } else {
             failed.push(entry);
           }
