@@ -18,6 +18,19 @@ export interface Block {
   kind: Paragraph["kind"];
   /** The engine's translation, kept once `translated` has been edited by hand. */
   machine?: string;
+  /**
+   * Signature of the glossary entries the paragraph was translated with
+   * (glossary.ts `termSignature`); absent for none. Compared with the
+   * current glossary to find the paragraphs a glossary change affects.
+   */
+  terms?: string;
+  /**
+   * Set on the fragments of a paragraph that runs across a column or a page:
+   * they were translated as one text, and are translated again as one.
+   */
+  unit?: string;
+  /** this fragment's place in its unit */
+  part?: number;
 }
 
 export interface SavedTranslation {

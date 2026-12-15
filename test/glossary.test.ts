@@ -28,6 +28,7 @@ import {
   markDictionary,
   translateBatch,
 } from "../src/modules/refract/engines";
+import { glossaryStale, paragraphsWith } from "../src/modules/refract/fulltext";
 
 const fails: string[] = [];
 const ok = (n: string, c: boolean, extra = "") => {
@@ -303,6 +304,31 @@ ok("a short English term is English", looksEnglish(["litter decomposition rate"]
     ok("glossary engine scenarios run", false, String((e as any)?.stack || e));
   } finally {
     zotero.HTTP = previousHTTP;
+  }
+
+  /* Which paragraphs of an open translation a glossary change affects. A
+     paragraph cut by a page break was translated as one text, and is judged
+     as one: a term spanning the break counts. */
+  {
+    const block = (original: string, extra: Record<string, unknown> = {}) => ({
+      box: [0, 0, 1, 1], lines: [], original, translated: "译", fontSize: 10, kind: "body", ...extra,
+    });
+    const current = (text: string) => termSignature(termsIn(text, glossaryTerms()));
+    const first = "Litter decomposition slowed in winter.";
+    const overlay = {
+      pages: new Map<number, any[]>([
+        [0, [block(first, { terms: current(first) }), block("The effect of root exudates on soil organic", { unit: "u1", part: 0 })]],
+        [1, [block("matter was strong.", { unit: "u1", part: 1 })]],
+      ]),
+    };
+    g.addon.data.refract.overlays = new Map([["r1", overlay]]);
+    const reader = { _instanceID: "r1" };
+    ok("stale: nothing while the glossary is unchanged", glossaryStale(reader) === 0, String(glossaryStale(reader)));
+    addTerm({ source: "soil organic matter", target: "土壤有机质" });
+    ok("stale: a term across a page break marks its paragraph", glossaryStale(reader) === 1, String(glossaryStale(reader)));
+    ok("count: paragraphs containing a term", paragraphsWith(reader, "soil organic matter") === 1 && paragraphsWith(reader, "litter decomposition") === 1);
+    addTerm({ source: "litter decomposition", target: "凋落物分解" });
+    ok("stale: a changed rendering marks the paragraphs using it", glossaryStale(reader) === 2, String(glossaryStale(reader)));
   }
 
   console.log(fails.length ? `\n${fails.length} FAILURES` : "\nall green");

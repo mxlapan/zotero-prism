@@ -12,6 +12,7 @@ import { config } from "../../../package.json";
 import { getPref, setPref } from "../../utils/prefs";
 import { bi } from "../../utils/locale";
 import { translateBatch } from "./engines";
+import { activeTerms, termSignature, termsIn } from "./glossary";
 import {
   continuesInto,
   flowIntoLines,
@@ -355,13 +356,19 @@ export async function translateReader(
 
     // Back onto the fragments the page actually has room for.
     const translated: string[] = new Array(flat.length).fill("");
+    /** per fragment: its unit, its place in it, and the glossary entries it was translated with */
+    const origin: Array<{ unit?: string; part?: number; terms: string }> = [];
+    const glossary = activeTerms();
     units.forEach((unit, index) => {
       const pieces = splitAcross(
         byUnit[index] || "",
         unit.parts.map((part) => flat[part].paragraph.text.length),
       );
+      const terms = glossary.length ? termSignature(termsIn(unit.text, glossary)) : "";
       unit.parts.forEach((part, k) => {
         translated[part] = pieces[k] || "";
+        origin[part] =
+          unit.parts.length > 1 ? { unit: `u${index}`, part: k, terms } : { terms };
       });
     });
 
@@ -393,6 +400,8 @@ export async function translateReader(
         translated: text,
         fontSize: entry.paragraph.fontSize,
         kind: entry.paragraph.kind,
+        ...(origin[index].terms ? { terms: origin[index].terms } : {}),
+        ...(origin[index].unit ? { unit: origin[index].unit, part: origin[index].part } : {}),
       });
       overlay.pages.set(entry.page, blocks);
     });
@@ -1279,6 +1288,150 @@ function applyEdit(reader: any, ref: BlockRef, text: string) {
   overlay.marks = undefined;
   restyleReader(reader);
   void persist(reader, overlay);
+}
+
+/* ------------------------------------------------------------- glossary */
+
+interface Unit {
+  /** the fragments, in reading order */
+  blocks: Block[];
+  /** the text that was sent to the engine */
+  text: string;
+}
+
+/** The translation's paragraphs as they were sent: fragments of one unit together. */
+function unitsOf(overlay: Overlay): Unit[] {
+  const byKey = new Map<string, Array<{ page: number; block: Block }>>();
+  for (const [page, blocks] of [...overlay.pages.entries()].sort((a, b) => a[0] - b[0])) {
+    blocks.forEach((block, index) => {
+      const key = block.unit ?? `${page}:${index}`;
+      const list = byKey.get(key) || [];
+      list.push({ page, block });
+      byKey.set(key, list);
+    });
+  }
+  return [...byKey.values()].map((list) => {
+    list.sort((a, b) => (a.block.part ?? 0) - (b.block.part ?? 0) || a.page - b.page);
+    const blocks = list.map((entry) => entry.block);
+    return {
+      blocks,
+      text: blocks.map((block) => block.original).reduce((a, b) => joinContinuation(a, b)),
+    };
+  });
+}
+
+/** Paragraphs whose glossary entries are no longer the ones they were translated with. */
+function staleUnits(overlay: Overlay): Unit[] {
+  const glossary = activeTerms();
+  return unitsOf(overlay).filter((unit) => {
+    const now = glossary.length ? termSignature(termsIn(unit.text, glossary)) : "";
+    return now !== (unit.blocks[0].terms ?? "");
+  });
+}
+
+/** How many paragraphs of the open translation the glossary has changed for. */
+export function glossaryStale(reader: any): number {
+  const overlay = overlayFor(reader);
+  return overlay ? staleUnits(overlay).length : 0;
+}
+
+/** How many paragraphs of the open translation contain a term. */
+export function paragraphsWith(reader: any, source: string): number {
+  const overlay = overlayFor(reader);
+  if (!overlay || !source.trim()) return 0;
+  const probe = [{ id: "probe", source, target: "-", created: 0, updated: 0 }];
+  return unitsOf(overlay).filter((unit) => termsIn(unit.text, probe).length).length;
+}
+
+/**
+ * Translate again only the paragraphs the glossary has changed for. A
+ * paragraph edited by hand keeps the edit; the new machine translation goes
+ * underneath it, for "Restore machine translation". The page geometry and
+ * every other paragraph stay as they are.
+ */
+export async function updateForGlossary(reader: any): Promise<number> {
+  const overlay = overlayFor(reader);
+  if (!overlay) return 0;
+  const stale = staleUnits(overlay);
+  const progress = new ztoolkit.ProgressWindow(config.addonName, { closeOnClick: false })
+    .createLine({
+      text: stale.length
+        ? bi(`Updating ${stale.length} paragraph(s)…`, `正在更新 ${stale.length} 段译文…`)
+        : bi("No paragraph is affected by the glossary.", "没有受术语库变更影响的段落。"),
+      progress: stale.length ? 0 : 100,
+      type: stale.length ? "default" : "success",
+    })
+    .show(-1);
+  if (!stale.length) {
+    progress.startCloseTimer(2500);
+    return 0;
+  }
+  try {
+    let incomplete = 0;
+    const out = await translateBatch(
+      stale.map((unit) => unit.text),
+      {
+        to: overlay.to,
+        shouldStop: () => overlay.cancelled,
+        onIncomplete: (missing) => {
+          incomplete = missing;
+        },
+        onProgress: (done, total) =>
+          progress.changeLine({
+            text: `${bi("Updating", "正在更新")} ${done}/${total}`,
+            progress: (done / total) * 100,
+          }),
+      },
+    );
+    if (overlay.cancelled) return 0;
+    const glossary = activeTerms();
+    let updated = 0;
+    let kept = 0;
+    stale.forEach((unit, index) => {
+      const text = out[index];
+      if (!text) return;
+      const pieces = splitAcross(text, unit.blocks.map((block) => block.original.length));
+      const terms = glossary.length ? termSignature(termsIn(unit.text, glossary)) : "";
+      unit.blocks.forEach((block, k) => {
+        const machine = pieces[k] || "";
+        if (!machine) return;
+        if (block.machine !== undefined) {
+          block.machine = machine;
+          kept++;
+        } else {
+          block.translated = machine;
+        }
+        if (terms) block.terms = terms;
+        else delete block.terms;
+      });
+      updated++;
+    });
+    overlay.marks = undefined;
+    restyleReader(reader);
+    void persist(reader, overlay);
+    const notes = [
+      incomplete
+        ? bi(`${incomplete} could not be translated and keep their old text.`, `${incomplete} 段翻译失败，保留原译文。`)
+        : "",
+      kept
+        ? bi(
+            `${kept} edited by hand keep the edit; the new machine translation is under "Restore machine translation".`,
+            `${kept} 段手动修改的译文保留修改内容，新的机器译文可通过「恢复机器译文」查看。`,
+          )
+        : "",
+    ].filter(Boolean);
+    progress.changeLine({
+      text: `${bi(`Updated ${updated} paragraph(s).`, `已更新 ${updated} 段译文。`)}${notes.length ? ` ${notes.join(" ")}` : ""}`,
+      progress: 100,
+      type: incomplete ? "fail" : "success",
+    });
+    progress.startCloseTimer(notes.length ? 8000 : 3000);
+    return updated;
+  } catch (e: any) {
+    progress.changeLine({ text: `${bi("Failed: ", "失败：")}${e?.message || e}`, type: "fail" });
+    progress.startCloseTimer(6000);
+    throw e;
+  }
 }
 
 /** The window holding the reader: the main window, or a reader window of its own. */
