@@ -1,6 +1,7 @@
 /** Reader events can arrive through a wrapper before PDF.js has built its pages. */
 import assert from "node:assert/strict";
 import { hasOverlay, restoreReader } from "../src/modules/refract/fulltext";
+import { linkScroll } from "../src/modules/refract/scroll";
 import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks } from "../src/modules/refract/formulaMarks";
 
 const prefs = new Map<string, unknown>();
@@ -43,7 +44,57 @@ Object.assign(Zotero, {
 });
 Object.assign(addon.data, { alive: true, refract: { overlays } });
 
+function pane(height: number) {
+  const container = Object.assign(new EventTarget(), {
+    scrollTop: 0, clientHeight: 80, scrollHeight: height * 3 + 20,
+  }) as unknown as HTMLElement;
+  const _pages = [0, 1, 2].map((i) => ({
+    div: { offsetTop: i * (height + 10), offsetHeight: height } as HTMLElement,
+  }));
+  return { container, _pages };
+}
+
+function checkScroll() {
+  const left = pane(200), right = pane(200);
+  const a = left.container, b = right.container;
+  const key = "extensions.zotero.prism.refract.syncScroll";
+  const move = (node: HTMLElement, y: number) => {
+    node.scrollTop = y;
+    node.dispatchEvent(new Event("scroll"));
+  };
+  const link = linkScroll(left, right);
+  move(a, 57);
+  assert.equal(b.scrollTop, 57);
+  move(b, 288);
+  assert.equal(a.scrollTop, 288);
+  prefs.set(key, false);
+  move(a, 401);
+  assert.equal(b.scrollTop, 288);
+  prefs.set(key, true);
+  link.align();
+  assert.equal(b.scrollTop, 401);
+  link.detach();
+  move(b, 80);
+  assert.equal(a.scrollTop, 401);
+  console.log("PASS  scrolling works in both directions, can be disabled and detaches");
+
+  const larger = pane(300);
+  const zoom = linkScroll(left, larger);
+  move(a, 260);
+  assert.equal(larger.container.scrollTop, 385);
+  move(larger.container, 460);
+  assert.equal(a.scrollTop, 310);
+  move(a, 540);
+  assert.equal(larger.container.scrollTop, 840);
+  // The reflected event must not cause a second write or steal focus.
+  larger.container.dispatchEvent(new Event("scroll"));
+  assert.equal(a.scrollTop, 540);
+  zoom.detach();
+  console.log("PASS  unequal zoom uses the same page and in-page position, including the end");
+}
+
 (globalThis as any).__testsDone = (async () => {
+  checkScroll();
   const key = formulaKey(item, "first");
   const mark = { page: 1, boxes: [[0, 0, 20, 10], [0, 10, 20, 20]] as [number, number, number, number][] };
   writeFormulaMarks(key, [mark]);

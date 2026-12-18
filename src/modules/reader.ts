@@ -7,6 +7,7 @@ import { config } from "../../package.json";
 import { attachReaderShortcuts } from "./keys";
 import { bi } from "../utils/locale";
 import { el, injectStyle } from "../utils/dom";
+import { scrollSyncEnabled } from "./refract/scroll";
 import { getPref } from "../utils/prefs";
 import { promptsFor, renderPrompt, type PromptDef } from "./lens/prompts";
 import { chat } from "./lens/provider";
@@ -25,6 +26,7 @@ import {
   isShowingOriginal,
   restoreReader,
   toggleCompare,
+  toggleScrollSync,
   toggleOriginal,
   translateReader,
   translateToNote,
@@ -560,6 +562,11 @@ function toolbarRows(reader: any): MenuRow[] {
               .show(4000),
           );
         },
+      },
+      {
+        label: bi("Sync scrolling", "同步滚动"),
+        hint: scrollSyncEnabled() ? bi("On", "已开启") : bi("Off", "已关闭"),
+        run: () => toggleScrollSync(reader),
       },
       {
         // Only the paragraphs whose glossary entries have changed since they

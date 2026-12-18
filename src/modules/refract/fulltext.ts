@@ -40,6 +40,7 @@ import { escapeHTML, splitSentences } from "../../utils/text";
 import { pageText, pdfApp, pdfDocument, pdfReady, pageViews, unwrap } from "../../utils/reader";
 import { openProgress, showFailure } from "../../utils/progress";
 import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks, type FormulaMark } from "./formulaMarks";
+import { linkScroll, scrollSyncEnabled } from "./scroll";
 import { pickFormulaBlocks } from "./formulaPicker";
 import { revealNotes } from "../../utils/item";
 import { sleep } from "../../utils/window";
@@ -61,6 +62,9 @@ interface Overlay {
   /** highlights and underlines carried onto the translation, per block */
   marks?: Map<Block, Mark[]>;
   formulaMarks?: FormulaMark[];
+  scrollLink?: ReturnType<typeof linkScroll>;
+  disposeComparison?: () => void;
+  refreshComparison?: () => void;
   /** which annotations `marks` was worked out from */
   markSig?: string;
 }
@@ -514,10 +518,8 @@ function attach(reader: any, overlay: Overlay) {
     /* older viewer */
   }
 
-  // Zotero remembers a reader's split across restarts, so the panes can already
-  // be side by side without anyone having touched our menu row. The listener
-  // checks the split itself, so attaching it with the overlay is enough.
   syncSecondView(reader);
+  void restoreComparison(reader, overlay).catch((e) => Zotero.debug(`[Prism] comparison: ${e}`));
 }
 
 /**
@@ -1753,6 +1755,7 @@ export function clearReader(reader: any, options: { forget?: boolean } = {}) {
   const overlay = overlayFor(reader);
   if (!overlay) return;
   overlay.cancelled = true;
+  overlay.disposeComparison?.();
   const viewer = app(reader);
   if (overlay.listener) {
     try {
@@ -1916,6 +1919,7 @@ export async function translateToNote(
  * Both are tried, newest first.
  */
 export async function toggleCompare(reader: any): Promise<void> {
+  const wasSplit = isComparing(reader);
   const internal = reader?._internalReader;
   if (typeof internal?.toggleVerticalSplit === "function") {
     if (isComparing(reader)) internal.disableSplitView?.();
@@ -1930,9 +1934,71 @@ export async function toggleCompare(reader: any): Promise<void> {
       ),
     );
   }
-  // The sandbox has no bare setTimeout — see utils/window.
-  await sleep(400);
-  if (isComparing(reader)) syncSecondView(reader);
+  const split = isComparing(reader);
+  if (split !== wasSplit) setPref("refract.preferSideBySide", split);
+  overlayFor(reader)?.refreshComparison?.();
+}
+
+export function toggleScrollSync(reader: any) {
+  const enabled = !scrollSyncEnabled();
+  setPref("refract.syncScroll", enabled);
+  if (enabled) overlayFor(reader)?.scrollLink?.align();
+}
+
+/** Apply a profile choice only once there is a translation to compare. */
+async function restoreComparison(reader: any, overlay: Overlay) {
+  const internal = reader._internalReader;
+  if (!overlay.pages.size || typeof internal?.toggleVerticalSplit !== "function") return;
+  const live = () => addon.data.alive && !overlay.cancelled && overlayFor(reader) === overlay &&
+    !reader._isTabClosed && !reader._isUninitialized && reader._internalReader === internal;
+  await internal._primaryView?.initializedPromise;
+  if (!live()) return;
+  // With no explicit choice, keep the reader's own layout. Never replace a horizontal split.
+  const wanted = getPref<boolean | undefined>("refract.preferSideBySide");
+  if (wanted && !internal.splitType) internal.toggleVerticalSplit(true);
+  else if (wanted === false && internal.splitType === "vertical") internal.disableSplitView();
+
+  const win = reader._iframeWindow;
+  let previous = internal.splitType;
+  let secondary: any;
+  let observer: MutationObserver | undefined;
+  const disconnect = () => {
+    observer?.disconnect();
+    secondary = undefined;
+    overlay.scrollLink?.detach();
+    overlay.scrollLink = undefined;
+    win?.removeEventListener?.("pagehide", disconnect);
+  };
+  async function update() {
+    if (!live()) return disconnect();
+    const type = internal.splitType;
+    if (type !== previous && !internal._suspended && !win?.closed) {
+      if (type === "vertical") setPref("refract.preferSideBySide", true);
+      else if (previous === "vertical" && !type) setPref("refract.preferSideBySide", false);
+    }
+    previous = type;
+    const current = type === "vertical" ? internal._secondaryView : undefined;
+    if (current === secondary) return;
+    secondary = current;
+    overlay.scrollLink?.detach();
+    overlay.scrollLink = undefined;
+    if (!current) return;
+    await current.initializedPromise;
+    if (!live() || current !== secondary || current !== internal._secondaryView) return;
+    const left = app(reader)?.pdfViewer;
+    const right = unwrap(current._iframeWindow)?.PDFViewerApplication?.pdfViewer;
+    if (left?.container && right?.container) overlay.scrollLink = linkScroll(left, right);
+  }
+  const refresh = () => void update().catch((e) => Zotero.debug(`[Prism] comparison: ${e}`));
+  overlay.disposeComparison = disconnect;
+  overlay.refreshComparison = refresh;
+  // Zotero's own divider can also create or destroy the secondary frame.
+  if (win?.MutationObserver && win.document?.body) {
+    observer = new win.MutationObserver(refresh) as MutationObserver;
+    observer.observe(win.document.body, { attributes: true, attributeFilter: ["class"] });
+  }
+  win?.addEventListener?.("pagehide", disconnect, { once: true });
+  refresh();
 }
 
 export function isComparing(reader: any): boolean {
@@ -1948,7 +2014,7 @@ export function isComparing(reader: any): boolean {
 }
 
 /**
- * Keep the original pane on the page the translated pane is showing.
+ * Page-only fallback for readers without a pair of scroll containers.
  *
  * Zotero scrolls its two panes independently, so without this the comparison
  * stops being one after a page or two. The route matters: the reader's own
@@ -1962,7 +2028,8 @@ function syncSecondView(reader: any) {
   const viewer = app(reader);
   if (!viewer?.eventBus || (reader as any).__prismCompareSync) return;
   const listener = (event: any) => {
-    if (!isComparing(reader)) return;
+    const overlay = overlayFor(reader);
+    if (!overlay || overlay.scrollLink || !isComparing(reader) || !scrollSyncEnabled()) return;
     const page = Number(event?.pageNumber);
     if (!Number.isFinite(page) || page < 1) return;
     try {
