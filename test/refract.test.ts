@@ -1,6 +1,7 @@
 /** Reader events can arrive through a wrapper before PDF.js has built its pages. */
 import assert from "node:assert/strict";
 import { hasOverlay, restoreReader } from "../src/modules/refract/fulltext";
+import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks } from "../src/modules/refract/formulaMarks";
 
 const prefs = new Map<string, unknown>();
 const overlays = new Map<string, any>();
@@ -36,13 +37,28 @@ Object.assign(globalThis, {
 Object.assign(Zotero, {
   DataDirectory: { dir: "test" },
   Items: { get: () => item },
-  Prefs: { get: (k: string) => prefs.get(k), set: (k: string, v: unknown) => prefs.set(k, v) },
+  Prefs: { get: (k: string) => prefs.get(k), set: (k: string, v: unknown) => prefs.set(k, v), clear: (k: string) => prefs.delete(k) },
   Reader: { _readers: [reader] },
   getMainWindow: () => ({ setTimeout: (done: () => void) => { tick(); done(); } }),
 });
 Object.assign(addon.data, { alive: true, refract: { overlays } });
 
 (globalThis as any).__testsDone = (async () => {
+  const key = formulaKey(item, "first");
+  const mark = { page: 1, boxes: [[0, 0, 20, 10], [0, 10, 20, 20]] as [number, number, number, number][] };
+  writeFormulaMarks(key, [mark]);
+  const stored = readFormulaMarks(key);
+  assert.deepEqual(stored, [mark]);
+  assert.equal(markedFormula(stored, 1, [1, 1, 19, 10]), true);
+  assert.equal(markedFormula(stored, 1, [0, 10, 20, 20]), true);
+  assert.equal(markedFormula(stored, 1, [0, 19, 20, 30]), false);
+  assert.equal(markedFormula(stored, 0, [1, 1, 19, 10]), false);
+  assert.deepEqual(readFormulaMarks(formulaKey(item, "changed")), []);
+  assert.deepEqual(readFormulaMarks(formulaKey({ ...item, libraryID: 2 }, "first")), []);
+  writeFormulaMarks(key, []);
+  assert.deepEqual(readFormulaMarks(key), []);
+  console.log("PASS  formula regions survive layout shifts, spare neighbours and undo together");
+
   const enabled = "extensions.zotero.prism.refract.restoreTranslation";
   prefs.set(enabled, false);
   await restoreReader(eventReader);
