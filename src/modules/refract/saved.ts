@@ -60,7 +60,8 @@ export async function loadSaved(item: Zotero.Item): Promise<SavedTranslation | n
   try {
     const path = await pathFor(item);
     if (!(await IOUtils.exists(path))) return null;
-    const data = (await IOUtils.readJSON(path)) as SavedTranslation;
+    // Construct the page arrays in the plugin's own compartment before iterating them.
+    const data = JSON.parse(await IOUtils.readUTF8(path)) as SavedTranslation;
     if (data?.version !== 1 || !Array.isArray(data.pages)) return null;
     return data;
   } catch (e) {

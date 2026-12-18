@@ -1787,10 +1787,18 @@ const restoring = new Set<string>();
  * the file has changed since it was translated, since the saved boxes would
  * no longer sit on the text.
  */
-export async function restoreReader(reader: any) {
-  if (!getPref<boolean>("refract.restoreTranslation", true)) return;
+export async function restoreReader(reader: any, { manual = false } = {}) {
+  if (!manual && !getPref<boolean>("refract.restoreTranslation", true)) return;
   const id: string | undefined = reader?._instanceID;
-  if (!id || overlayFor(reader) || restoring.has(id)) return;
+  if (!id || overlayFor(reader)) return;
+  if (restoring.has(id)) return "pending";
+
+  // Toolbar events can hand us a wrapper. Match the specific reader, since
+  // two tabs or windows can show the same attachment.
+  const live = (Zotero.Reader as any)._readers?.find(
+    (other: any) => other._instanceID === id && other.itemID === reader.itemID,
+  );
+  reader = live ?? reader;
   const attachment = attachmentOf(reader);
   if (!attachment) return;
   restoring.add(id);
@@ -1798,7 +1806,8 @@ export async function restoreReader(reader: any) {
     const saved = await loadSaved(attachment);
     if (!saved?.pages.length) return;
     const viewer = await viewerFor(reader);
-    if (!viewer?.pdfDocument || overlayFor(reader)) return;
+    if (!viewer || overlayFor(reader) || reader.itemID !== attachment.id) return;
+    if (reader._isTabClosed || reader._isUninitialized || !addon.data.alive) return;
     const fingerprint = fingerprintOf(viewer);
     if (saved.fingerprint && fingerprint && saved.fingerprint !== fingerprint) {
       Zotero.debug(`[Prism] ${attachment.key} changed since it was translated; not restoring`);
@@ -1817,7 +1826,13 @@ export async function restoreReader(reader: any) {
       notes: saved.notes,
     };
     addon.data.refract.overlays.set(id, overlay);
-    attach(reader, overlay);
+    try {
+      attach(reader, overlay);
+    } catch (error) {
+      // A failed first paint must not block another attempt.
+      clearReader(reader);
+      throw error;
+    }
     Zotero.debug(`[Prism] restored the saved translation of ${attachment.key}`);
   } catch (e) {
     Zotero.debug(`[Prism] could not restore the translation: ${e}`);
@@ -1833,9 +1848,18 @@ export async function restoreReader(reader: any) {
 async function viewerFor(reader: any, timeoutMS = 30000): Promise<any> {
   const start = Date.now();
   while (Date.now() - start < timeoutMS) {
-    if (pdfApp(reader)?.pdfDocument) return pdfReady(reader);
-    if (!((Zotero.Reader as any)._readers || []).includes(reader)) return null;
-    await sleep(300);
+    if (reader._isTabClosed || reader._isUninitialized || !addon.data.alive) return null;
+    try {
+      const viewer = pdfApp(reader);
+      // pdfDocument can exist before the first page view. Waiting on the
+      // whole document's pagesPromise here would also bypass the timeout.
+      if (viewer?.pdfDocument && viewer.pdfViewer?._pages?.length && viewerDoc(reader)) {
+        return viewer;
+      }
+    } catch {
+      // The reader may still be replacing its initial frame.
+    }
+    await sleep(250);
   }
   return null;
 }

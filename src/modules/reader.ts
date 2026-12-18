@@ -354,11 +354,10 @@ function currentPage(reader: any): number {
 function onToolbar(event: any) {
   const { reader, doc, append } = event;
   append(toolbarButton(reader, doc));
+  // Restore independently of the other toolbar hooks.
+  if (refractOn()) void restoreReader(reader);
   bindReaderKeys(reader, doc);
   watchAnnotationPopups(reader, doc);
-  // A reader is first heard of here; a paper translated before gets its
-  // translation back without asking anyone for it.
-  if (refractOn()) void restoreReader(reader);
 }
 
 /**
@@ -442,6 +441,7 @@ function primeOpenReaders() {
   for (const reader of (Zotero.Reader as any)._readers || []) {
     try {
       const doc = reader?._iframeWindow?.document as Document | undefined;
+      if (refractOn()) void restoreReader(reader);
       const slot = doc?.querySelector(".toolbar .end .custom-sections");
       if (!doc || !slot || slot.querySelector(".prism-toolbar-btn")) continue;
       const section = doc.createElement("div");
@@ -450,7 +450,6 @@ function primeOpenReaders() {
       slot.append(section);
       bindReaderKeys(reader, doc);
       watchAnnotationPopups(reader, doc);
-      if (refractOn()) void restoreReader(reader);
       Zotero.debug("[Prism] toolbar button added to an already-open reader");
     } catch (e) {
       Zotero.debug(`[Prism] could not prime an open reader: ${e}`);
@@ -535,6 +534,24 @@ function toolbarRows(reader: any): MenuRow[] {
       label: bi("Translate missing paragraphs", "补译未完成的段落"),
       hint: String(missing),
       run: () => void translateMissing(reader).catch((e: any) => Zotero.debug(`[Prism] ${e}`)),
+    });
+  }
+  if (refractOn() && !translated) {
+    rows.push({
+      label: bi("Restore saved translation", "恢复本地译文"),
+      run: async () => {
+        const status = await restoreReader(reader, { manual: true });
+        if (hasOverlay(reader)) return;
+        const pending = status === "pending";
+        new ztoolkit.ProgressWindow(config.addonName)
+          .createLine({
+            text: pending
+              ? bi("Loading the saved translation…", "正在载入本地译文…")
+              : bi("No matching translation could be loaded.", "未能载入匹配的本地译文。"),
+            type: pending ? "default" : "fail",
+          })
+          .show(4000);
+      },
     });
   }
   if (refractOn() && translated) {
