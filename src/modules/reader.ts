@@ -18,6 +18,7 @@ import {
   copyBlock,
   editBlock,
   editedCount,
+  formulaActions,
   glossaryStale,
   missingCount,
   notesState,
@@ -557,6 +558,7 @@ function toolbarRows(reader: any): MenuRow[] {
   if (refractOn() && translated) {
     const notes = notesState(reader);
     rows.push(
+      ...formulaActions(reader),
       { label: bi("Font larger", "字号增大"), hint: "A+", run: () => adjust(reader, "font", 1) },
       { label: bi("Font smaller", "字号减小"), hint: "A-", run: () => adjust(reader, "font", -1) },
       { label: bi("Line spacing +", "行距增大"), run: () => adjust(reader, "line", 0.1) },
@@ -902,6 +904,11 @@ function onViewMenu(event: any) {
     });
   }
   const block = contextBlock(reader);
+  if (refractOn()) {
+    for (const action of formulaActions(reader, block)) {
+      append({ label: bi("Prism: ", "棱镜：") + action.label, onCommand: action.run });
+    }
+  }
   if (block) {
     append({
       label: bi("Prism: edit this translation", "棱镜：编辑这段译文"),

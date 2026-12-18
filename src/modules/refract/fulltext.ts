@@ -41,7 +41,9 @@ import { chat } from "../lens/provider";
 import { rectIn } from "../lens/resultPanel";
 import { escapeHTML, splitSentences } from "../../utils/text";
 import { pageText, pdfApp, pdfDocument, pdfReady, pageViews, unwrap } from "../../utils/reader";
-import { openProgress } from "../../utils/progress";
+import { openProgress, showFailure } from "../../utils/progress";
+import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks, type FormulaMark } from "./formulaMarks";
+import { pickFormulaBlocks } from "./formulaPicker";
 import { revealNotes } from "../../utils/item";
 import { sleep } from "../../utils/window";
 
@@ -61,6 +63,7 @@ interface Overlay {
   fingerprint: string;
   /** highlights and underlines carried onto the translation, per block */
   marks?: Map<Block, Mark[]>;
+  formulaMarks?: FormulaMark[];
   /** which annotations `marks` was worked out from */
   markSig?: string;
   /** paragraphs no translation could be got for; they stay in the original */
@@ -111,6 +114,28 @@ const OVERLAY_CSS = `
 .prism-tr-block[data-kind="heading"] { font-weight: 650; }
 .prism-tr-layer[data-original="1"] .prism-tr-block { opacity: 0; pointer-events: none; }
 .prism-tr-block.prism-tr-hot { box-shadow: 0 0 0 1px rgba(46,127,212,.55); }
+.prism-tr-block.prism-formula-selected { outline: 2px solid #1375ce; }
+#prism-formula-pick {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+}
+#prism-formula-pick > div { position: absolute; pointer-events: none; }
+#prism-formula-pick > div:first-child {
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: white;
+  font: 14px/1.5 sans-serif;
+  background: #153858;
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+#prism-formula-pick > div:last-child { border: 1px solid #1771ca; background: #1771ca22; }
 .prism-tr-block.prism-tr-peek { opacity: .12; }
 .prism-tr-tip {
   position: fixed;
@@ -195,6 +220,7 @@ async function collect(
   const skipReferences = getPref<boolean>("refract.skipReferences", true);
   const skipCaptions = getPref<boolean>("refract.skipCaptions", false);
   const keepFormulas = getPref<boolean>("refract.keepFormulas", true);
+  const marks = readFormulaMarks(formulaKey(attachmentOf(reader), fingerprintOf(viewer)));
   const bodyOnly = getPref<boolean>("refract.bodyOnly", true);
   // The reference list runs from wherever it starts to the end of the paper.
   const state = { inReferences: false };
@@ -217,7 +243,7 @@ async function collect(
         pageHeight: page.height,
         firstPage: index === 0,
         state,
-      }),
+      }).filter((paragraph) => !markedFormula(marks, index, paragraph.box)),
     );
   }
   if (!extracted && total) {
@@ -477,6 +503,7 @@ function attach(reader: any, overlay: Overlay) {
   const viewer = app(reader);
   const doc = viewerDoc(reader);
   if (!doc) return;
+  overlay.formulaMarks = readFormulaMarks(formulaKey(attachmentOf(reader), overlay.fingerprint));
   injectCSS(doc);
   wire(reader, doc);
 
@@ -564,6 +591,7 @@ function renderPage(pageView: any, overlay: Overlay, doc: Document) {
   const inks = blockInks(pageView, blocks, rects, colors);
 
   for (const [i, block] of blocks.entries()) {
+    if (markedFormula(overlay.formulaMarks, index, block.box)) continue;
     const rect = rects[i];
     if (rect.width < 8 || rect.height < 5) continue;
 
@@ -1263,6 +1291,70 @@ export function contextBlock(reader: any): BlockRef | null {
   return { page: hit.page, index: hit.index };
 }
 
+/** Apply a mark without rewriting the saved translation or its hand edits. */
+function changeFormulaMarks(reader: any, overlay: Overlay, mark?: FormulaMark) {
+  if (overlay !== overlayFor(reader) || overlay.cancelled || reader._isTabClosed) return;
+  const key = formulaKey(attachmentOf(reader), overlay.fingerprint);
+  if (!key) {
+    showFailure(bi("Could not identify the PDF.", "无法识别当前 PDF，未保存标记。"));
+    return;
+  }
+  const marks = readFormulaMarks(key);
+  if (mark) marks.push(mark);
+  else if (!marks.pop()) return;
+  try {
+    writeFormulaMarks(key, marks);
+  } catch (error) {
+    showFailure(error, bi("Save formula marks", "保存公式标记"));
+    return;
+  }
+  for (const current of (Zotero.Reader as any)._readers || []) {
+    const other = overlayFor(current);
+    if (other?.itemID !== overlay.itemID || other.fingerprint !== overlay.fingerprint) continue;
+    other.formulaMarks = marks;
+    restyleReader(current);
+  }
+  const text = mark
+    ? bi("Formula marked. Original PDF retained.", `已保留 ${mark.boxes.length} 个公式块的原文。`)
+    : bi("Last formula mark undone.", "已撤销上次公式标记。");
+  new ztoolkit.ProgressWindow(config.addonName).createLine({ text, type: "success" }).show(2500);
+}
+
+export function formulaActions(reader: any, ref?: BlockRef | null) {
+  const actions: Array<{ label: string; run: () => void }> = [];
+  const overlay = overlayFor(reader);
+  if (!overlay?.pages.size) return actions;
+  if (!overlay.showOriginal) {
+    const block = ref && blockOf(reader, ref);
+    if (ref && block) {
+      actions.push({
+        label: bi("Mark as formula (do not translate)", "标记为公式（不翻译）"),
+        run: () => changeFormulaMarks(reader, overlay, { page: ref.page, boxes: [block.box] }),
+      });
+    }
+    actions.push({
+      label: bi("Select formula region", "框选公式（不翻译）"),
+      run: () => {
+        const doc = viewerDoc(reader);
+        if (!doc) return;
+        hideTip(doc);
+        pickFormulaBlocks(doc, (page, indices) => {
+          if (!indices.length) return;
+          const boxes = indices.map((index) => overlay.pages.get(page)![index].box);
+          changeFormulaMarks(reader, overlay, { page, boxes });
+        });
+      },
+    });
+  }
+  if (overlay.formulaMarks?.length) {
+    actions.push({
+      label: bi("Undo last formula mark", "撤销上次公式标记"),
+      run: () => changeFormulaMarks(reader, overlay),
+    });
+  }
+  return actions;
+}
+
 export function copyBlock(reader: any, ref: BlockRef) {
   const block = blockOf(reader, ref);
   if (block) new ztoolkit.Clipboard().addText(block.translated, "text/plain").copy();
@@ -1328,10 +1420,11 @@ interface Unit {
 }
 
 /** The translation's paragraphs as they were sent: fragments of one unit together. */
-function unitsOf(pages: Map<number, Block[]>): Unit[] {
+function unitsOf(pages: Map<number, Block[]>, marks?: FormulaMark[]): Unit[] {
   const byKey = new Map<string, Array<{ page: number; block: Block }>>();
   for (const [page, blocks] of [...pages.entries()].sort((a, b) => a[0] - b[0])) {
     blocks.forEach((block, index) => {
+      if (markedFormula(marks, page, block.box)) return;
       const key = block.unit ?? `${page}:${index}`;
       const list = byKey.get(key) || [];
       list.push({ page, block });
@@ -1351,7 +1444,7 @@ function unitsOf(pages: Map<number, Block[]>): Unit[] {
 /** Paragraphs whose glossary entries are no longer the ones they were translated with. */
 function staleUnits(overlay: Overlay): Unit[] {
   const glossary = activeTerms();
-  return unitsOf(overlay.pages).filter((unit) => {
+  return unitsOf(overlay.pages, overlay.formulaMarks).filter((unit) => {
     const now = glossary.length ? termSignature(termsIn(unit.text, glossary)) : "";
     return now !== (unit.blocks[0].terms ?? "");
   });
@@ -1368,7 +1461,7 @@ export function paragraphsWith(reader: any, source: string): number {
   const overlay = overlayFor(reader);
   if (!overlay || !source.trim()) return 0;
   const probe = [{ id: "probe", source, target: "-", created: 0, updated: 0 }];
-  return unitsOf(overlay.pages).filter((unit) => termsIn(unit.text, probe).length).length;
+  return unitsOf(overlay.pages, overlay.formulaMarks).filter((unit) => termsIn(unit.text, probe).length).length;
 }
 
 /**
