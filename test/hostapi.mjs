@@ -29,7 +29,7 @@ const strip = (text) =>
   text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 const sources = walk(join(root, "src")).map((path) => [path, strip(readFileSync(path, "utf8"))]);
 const hooksSource = readFileSync(join(root, "src/hooks.ts"), "utf8");
-const rel = (path) => path.slice(root.length + 1);
+const rel = (path) => path.slice(root.length + 1).replaceAll("\\", "/");
 
 /* ---------------------------------------------------------------- tabs ---
    Zotero 10's Zotero_Tabs._update() reads `tab.data.icon` for every non-library
@@ -421,6 +421,9 @@ const INTERNAL = new Set([
   "lens.profiles",
   "lens.prompts",
   "lens.readerBindMode",
+  // Reader menu state, managed directly from the translated PDF.
+  "refract.preferSideBySide",
+  "refract.syncScroll",
   "spectrum.matrixFields",
   "spectrum.tabGroups",
   "spectrum.viewGroups",
