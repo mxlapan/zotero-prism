@@ -38,7 +38,10 @@ import { editTranslation } from "./editor";
 import { rectIn } from "../lens/resultPanel";
 import { escapeHTML, splitSentences } from "../../utils/text";
 import { pageText, pdfApp, pdfDocument, pdfReady, pageViews, unwrap } from "../../utils/reader";
-import { openProgress } from "../../utils/progress";
+import { openProgress, showFailure } from "../../utils/progress";
+import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks, type FormulaMark } from "./formulaMarks";
+import { linkScroll, scrollSyncEnabled } from "./scroll";
+import { pickFormulaBlocks } from "./formulaPicker";
 import { revealNotes } from "../../utils/item";
 import { sleep } from "../../utils/window";
 
@@ -58,6 +61,10 @@ interface Overlay {
   fingerprint: string;
   /** highlights and underlines carried onto the translation, per block */
   marks?: Map<Block, Mark[]>;
+  formulaMarks?: FormulaMark[];
+  scrollLink?: ReturnType<typeof linkScroll>;
+  disposeComparison?: () => void;
+  refreshComparison?: () => void;
   /** which annotations `marks` was worked out from */
   markSig?: string;
 }
@@ -102,6 +109,28 @@ const OVERLAY_CSS = `
 .prism-tr-block[data-kind="heading"] { font-weight: 650; }
 .prism-tr-layer[data-original="1"] .prism-tr-block { opacity: 0; pointer-events: none; }
 .prism-tr-block.prism-tr-hot { box-shadow: 0 0 0 1px rgba(46,127,212,.55); }
+.prism-tr-block.prism-formula-selected { outline: 2px solid #1375ce; }
+#prism-formula-pick {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+}
+#prism-formula-pick > div { position: absolute; pointer-events: none; }
+#prism-formula-pick > div:first-child {
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: white;
+  font: 14px/1.5 sans-serif;
+  background: #153858;
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+#prism-formula-pick > div:last-child { border: 1px solid #1771ca; background: #1771ca22; }
 .prism-tr-block.prism-tr-peek { opacity: .12; }
 .prism-tr-tip {
   position: fixed;
@@ -184,6 +213,7 @@ async function collect(
   const skipReferences = getPref<boolean>("refract.skipReferences", true);
   const skipCaptions = getPref<boolean>("refract.skipCaptions", false);
   const keepFormulas = getPref<boolean>("refract.keepFormulas", true);
+  const marks = readFormulaMarks(formulaKey(attachmentOf(reader), fingerprintOf(viewer)));
   const bodyOnly = getPref<boolean>("refract.bodyOnly", true);
   // The reference list runs from wherever it starts to the end of the paper.
   const state = { inReferences: false };
@@ -206,7 +236,7 @@ async function collect(
         pageHeight: page.height,
         firstPage: index === 0,
         state,
-      }),
+      }).filter((paragraph) => !markedFormula(marks, index, paragraph.box)),
     );
   }
   if (!extracted && total) {
@@ -468,6 +498,7 @@ function attach(reader: any, overlay: Overlay) {
   const viewer = app(reader);
   const doc = viewerDoc(reader);
   if (!doc) return;
+  overlay.formulaMarks = readFormulaMarks(formulaKey(attachmentOf(reader), overlay.fingerprint));
   injectCSS(doc);
   wire(reader, doc);
 
@@ -487,10 +518,8 @@ function attach(reader: any, overlay: Overlay) {
     /* older viewer */
   }
 
-  // Zotero remembers a reader's split across restarts, so the panes can already
-  // be side by side without anyone having touched our menu row. The listener
-  // checks the split itself, so attaching it with the overlay is enough.
   syncSecondView(reader);
+  void restoreComparison(reader, overlay).catch((e) => Zotero.debug(`[Prism] comparison: ${e}`));
 }
 
 /**
@@ -554,6 +583,7 @@ function renderPage(pageView: any, overlay: Overlay, doc: Document) {
   const inks = blockInks(pageView, blocks, rects, colors);
 
   for (const [i, block] of blocks.entries()) {
+    if (markedFormula(overlay.formulaMarks, index, block.box)) continue;
     const rect = rects[i];
     if (rect.width < 8 || rect.height < 5) continue;
 
@@ -1241,6 +1271,70 @@ export function contextBlock(reader: any): BlockRef | null {
   return { page: hit.page, index: hit.index };
 }
 
+/** Apply a mark without rewriting the saved translation or its hand edits. */
+function changeFormulaMarks(reader: any, overlay: Overlay, mark?: FormulaMark) {
+  if (overlay !== overlayFor(reader) || overlay.cancelled || reader._isTabClosed) return;
+  const key = formulaKey(attachmentOf(reader), overlay.fingerprint);
+  if (!key) {
+    showFailure(bi("Could not identify the PDF.", "无法识别当前 PDF，未保存标记。"));
+    return;
+  }
+  const marks = readFormulaMarks(key);
+  if (mark) marks.push(mark);
+  else if (!marks.pop()) return;
+  try {
+    writeFormulaMarks(key, marks);
+  } catch (error) {
+    showFailure(error, bi("Save formula marks", "保存公式标记"));
+    return;
+  }
+  for (const current of (Zotero.Reader as any)._readers || []) {
+    const other = overlayFor(current);
+    if (other?.itemID !== overlay.itemID || other.fingerprint !== overlay.fingerprint) continue;
+    other.formulaMarks = marks;
+    restyleReader(current);
+  }
+  const text = mark
+    ? bi("Formula marked. Original PDF retained.", `已保留 ${mark.boxes.length} 个公式块的原文。`)
+    : bi("Last formula mark undone.", "已撤销上次公式标记。");
+  new ztoolkit.ProgressWindow(config.addonName).createLine({ text, type: "success" }).show(2500);
+}
+
+export function formulaActions(reader: any, ref?: BlockRef | null) {
+  const actions: Array<{ label: string; run: () => void }> = [];
+  const overlay = overlayFor(reader);
+  if (!overlay?.pages.size) return actions;
+  if (!overlay.showOriginal) {
+    const block = ref && blockOf(reader, ref);
+    if (ref && block) {
+      actions.push({
+        label: bi("Mark as formula (do not translate)", "标记为公式（不翻译）"),
+        run: () => changeFormulaMarks(reader, overlay, { page: ref.page, boxes: [block.box] }),
+      });
+    }
+    actions.push({
+      label: bi("Select formula region", "框选公式（不翻译）"),
+      run: () => {
+        const doc = viewerDoc(reader);
+        if (!doc) return;
+        hideTip(doc);
+        pickFormulaBlocks(doc, (page, indices) => {
+          if (!indices.length) return;
+          const boxes = indices.map((index) => overlay.pages.get(page)![index].box);
+          changeFormulaMarks(reader, overlay, { page, boxes });
+        });
+      },
+    });
+  }
+  if (overlay.formulaMarks?.length) {
+    actions.push({
+      label: bi("Undo last formula mark", "撤销上次公式标记"),
+      run: () => changeFormulaMarks(reader, overlay),
+    });
+  }
+  return actions;
+}
+
 export function copyBlock(reader: any, ref: BlockRef) {
   const block = blockOf(reader, ref);
   if (block) new ztoolkit.Clipboard().addText(block.translated, "text/plain").copy();
@@ -1304,6 +1398,7 @@ function unitsOf(overlay: Overlay): Unit[] {
   const byKey = new Map<string, Array<{ page: number; block: Block }>>();
   for (const [page, blocks] of [...overlay.pages.entries()].sort((a, b) => a[0] - b[0])) {
     blocks.forEach((block, index) => {
+      if (markedFormula(overlay.formulaMarks, page, block.box)) return;
       const key = block.unit ?? `${page}:${index}`;
       const list = byKey.get(key) || [];
       list.push({ page, block });
@@ -1555,10 +1650,18 @@ const restoring = new Set<string>();
  * the file has changed since it was translated, since the saved boxes would
  * no longer sit on the text.
  */
-export async function restoreReader(reader: any) {
-  if (!getPref<boolean>("refract.restoreTranslation", true)) return;
+export async function restoreReader(reader: any, { manual = false } = {}) {
+  if (!manual && !getPref<boolean>("refract.restoreTranslation", true)) return;
   const id: string | undefined = reader?._instanceID;
-  if (!id || overlayFor(reader) || restoring.has(id)) return;
+  if (!id || overlayFor(reader)) return;
+  if (restoring.has(id)) return "pending";
+
+  // Toolbar events can hand us a wrapper. Match the specific reader, since
+  // two tabs or windows can show the same attachment.
+  const live = (Zotero.Reader as any)._readers?.find(
+    (other: any) => other._instanceID === id && other.itemID === reader.itemID,
+  );
+  reader = live ?? reader;
   const attachment = attachmentOf(reader);
   if (!attachment) return;
   restoring.add(id);
@@ -1566,7 +1669,8 @@ export async function restoreReader(reader: any) {
     const saved = await loadSaved(attachment);
     if (!saved?.pages.length) return;
     const viewer = await viewerFor(reader);
-    if (!viewer?.pdfDocument || overlayFor(reader)) return;
+    if (!viewer || overlayFor(reader) || reader.itemID !== attachment.id) return;
+    if (reader._isTabClosed || reader._isUninitialized || !addon.data.alive) return;
     const fingerprint = fingerprintOf(viewer);
     if (saved.fingerprint && fingerprint && saved.fingerprint !== fingerprint) {
       Zotero.debug(`[Prism] ${attachment.key} changed since it was translated; not restoring`);
@@ -1583,7 +1687,13 @@ export async function restoreReader(reader: any) {
       fingerprint: saved.fingerprint || fingerprint,
     };
     addon.data.refract.overlays.set(id, overlay);
-    attach(reader, overlay);
+    try {
+      attach(reader, overlay);
+    } catch (error) {
+      // A failed first paint must not block another attempt.
+      clearReader(reader);
+      throw error;
+    }
     Zotero.debug(`[Prism] restored the saved translation of ${attachment.key}`);
   } catch (e) {
     Zotero.debug(`[Prism] could not restore the translation: ${e}`);
@@ -1599,9 +1709,18 @@ export async function restoreReader(reader: any) {
 async function viewerFor(reader: any, timeoutMS = 30000): Promise<any> {
   const start = Date.now();
   while (Date.now() - start < timeoutMS) {
-    if (pdfApp(reader)?.pdfDocument) return pdfReady(reader);
-    if (!((Zotero.Reader as any)._readers || []).includes(reader)) return null;
-    await sleep(300);
+    if (reader._isTabClosed || reader._isUninitialized || !addon.data.alive) return null;
+    try {
+      const viewer = pdfApp(reader);
+      // pdfDocument can exist before the first page view. Waiting on the
+      // whole document's pagesPromise here would also bypass the timeout.
+      if (viewer?.pdfDocument && viewer.pdfViewer?._pages?.length && viewerDoc(reader)) {
+        return viewer;
+      }
+    } catch {
+      // The reader may still be replacing its initial frame.
+    }
+    await sleep(250);
   }
   return null;
 }
@@ -1636,6 +1755,7 @@ export function clearReader(reader: any, options: { forget?: boolean } = {}) {
   const overlay = overlayFor(reader);
   if (!overlay) return;
   overlay.cancelled = true;
+  overlay.disposeComparison?.();
   const viewer = app(reader);
   if (overlay.listener) {
     try {
@@ -1799,6 +1919,7 @@ export async function translateToNote(
  * Both are tried, newest first.
  */
 export async function toggleCompare(reader: any): Promise<void> {
+  const wasSplit = isComparing(reader);
   const internal = reader?._internalReader;
   if (typeof internal?.toggleVerticalSplit === "function") {
     if (isComparing(reader)) internal.disableSplitView?.();
@@ -1813,9 +1934,71 @@ export async function toggleCompare(reader: any): Promise<void> {
       ),
     );
   }
-  // The sandbox has no bare setTimeout — see utils/window.
-  await sleep(400);
-  if (isComparing(reader)) syncSecondView(reader);
+  const split = isComparing(reader);
+  if (split !== wasSplit) setPref("refract.preferSideBySide", split);
+  overlayFor(reader)?.refreshComparison?.();
+}
+
+export function toggleScrollSync(reader: any) {
+  const enabled = !scrollSyncEnabled();
+  setPref("refract.syncScroll", enabled);
+  if (enabled) overlayFor(reader)?.scrollLink?.align();
+}
+
+/** Apply a profile choice only once there is a translation to compare. */
+async function restoreComparison(reader: any, overlay: Overlay) {
+  const internal = reader._internalReader;
+  if (!overlay.pages.size || typeof internal?.toggleVerticalSplit !== "function") return;
+  const live = () => addon.data.alive && !overlay.cancelled && overlayFor(reader) === overlay &&
+    !reader._isTabClosed && !reader._isUninitialized && reader._internalReader === internal;
+  await internal._primaryView?.initializedPromise;
+  if (!live()) return;
+  // With no explicit choice, keep the reader's own layout. Never replace a horizontal split.
+  const wanted = getPref<boolean | undefined>("refract.preferSideBySide");
+  if (wanted && !internal.splitType) internal.toggleVerticalSplit(true);
+  else if (wanted === false && internal.splitType === "vertical") internal.disableSplitView();
+
+  const win = reader._iframeWindow;
+  let previous = internal.splitType;
+  let secondary: any;
+  let observer: MutationObserver | undefined;
+  const disconnect = () => {
+    observer?.disconnect();
+    secondary = undefined;
+    overlay.scrollLink?.detach();
+    overlay.scrollLink = undefined;
+    win?.removeEventListener?.("pagehide", disconnect);
+  };
+  async function update() {
+    if (!live()) return disconnect();
+    const type = internal.splitType;
+    if (type !== previous && !internal._suspended && !win?.closed) {
+      if (type === "vertical") setPref("refract.preferSideBySide", true);
+      else if (previous === "vertical" && !type) setPref("refract.preferSideBySide", false);
+    }
+    previous = type;
+    const current = type === "vertical" ? internal._secondaryView : undefined;
+    if (current === secondary) return;
+    secondary = current;
+    overlay.scrollLink?.detach();
+    overlay.scrollLink = undefined;
+    if (!current) return;
+    await current.initializedPromise;
+    if (!live() || current !== secondary || current !== internal._secondaryView) return;
+    const left = app(reader)?.pdfViewer;
+    const right = unwrap(current._iframeWindow)?.PDFViewerApplication?.pdfViewer;
+    if (left?.container && right?.container) overlay.scrollLink = linkScroll(left, right);
+  }
+  const refresh = () => void update().catch((e) => Zotero.debug(`[Prism] comparison: ${e}`));
+  overlay.disposeComparison = disconnect;
+  overlay.refreshComparison = refresh;
+  // Zotero's own divider can also create or destroy the secondary frame.
+  if (win?.MutationObserver && win.document?.body) {
+    observer = new win.MutationObserver(refresh) as MutationObserver;
+    observer.observe(win.document.body, { attributes: true, attributeFilter: ["class"] });
+  }
+  win?.addEventListener?.("pagehide", disconnect, { once: true });
+  refresh();
 }
 
 export function isComparing(reader: any): boolean {
@@ -1831,7 +2014,7 @@ export function isComparing(reader: any): boolean {
 }
 
 /**
- * Keep the original pane on the page the translated pane is showing.
+ * Page-only fallback for readers without a pair of scroll containers.
  *
  * Zotero scrolls its two panes independently, so without this the comparison
  * stops being one after a page or two. The route matters: the reader's own
@@ -1845,7 +2028,8 @@ function syncSecondView(reader: any) {
   const viewer = app(reader);
   if (!viewer?.eventBus || (reader as any).__prismCompareSync) return;
   const listener = (event: any) => {
-    if (!isComparing(reader)) return;
+    const overlay = overlayFor(reader);
+    if (!overlay || overlay.scrollLink || !isComparing(reader) || !scrollSyncEnabled()) return;
     const page = Number(event?.pageNumber);
     if (!Number.isFinite(page) || page < 1) return;
     try {

@@ -7,6 +7,7 @@ import { config } from "../../package.json";
 import { attachReaderShortcuts } from "./keys";
 import { bi } from "../utils/locale";
 import { el, injectStyle } from "../utils/dom";
+import { scrollSyncEnabled } from "./refract/scroll";
 import { getPref } from "../utils/prefs";
 import { promptsFor, renderPrompt, type PromptDef } from "./lens/prompts";
 import { chat } from "./lens/provider";
@@ -18,12 +19,14 @@ import {
   copyBlock,
   editBlock,
   editedCount,
+  formulaActions,
   glossaryStale,
   hasOverlay,
   isComparing,
   isShowingOriginal,
   restoreReader,
   toggleCompare,
+  toggleScrollSync,
   toggleOriginal,
   translateReader,
   translateToNote,
@@ -350,11 +353,10 @@ function currentPage(reader: any): number {
 function onToolbar(event: any) {
   const { reader, doc, append } = event;
   append(toolbarButton(reader, doc));
+  // Restore independently of the other toolbar hooks.
+  if (refractOn()) void restoreReader(reader);
   bindReaderKeys(reader, doc);
   watchAnnotationPopups(reader, doc);
-  // A reader is first heard of here; a paper translated before gets its
-  // translation back without asking anyone for it.
-  if (refractOn()) void restoreReader(reader);
 }
 
 /**
@@ -438,6 +440,7 @@ function primeOpenReaders() {
   for (const reader of (Zotero.Reader as any)._readers || []) {
     try {
       const doc = reader?._iframeWindow?.document as Document | undefined;
+      if (refractOn()) void restoreReader(reader);
       const slot = doc?.querySelector(".toolbar .end .custom-sections");
       if (!doc || !slot || slot.querySelector(".prism-toolbar-btn")) continue;
       const section = doc.createElement("div");
@@ -446,7 +449,6 @@ function primeOpenReaders() {
       slot.append(section);
       bindReaderKeys(reader, doc);
       watchAnnotationPopups(reader, doc);
-      if (refractOn()) void restoreReader(reader);
       Zotero.debug("[Prism] toolbar button added to an already-open reader");
     } catch (e) {
       Zotero.debug(`[Prism] could not prime an open reader: ${e}`);
@@ -524,8 +526,27 @@ function toolbarRows(reader: any): MenuRow[] {
       },
     },
   );
+  if (refractOn() && !translated) {
+    rows.push({
+      label: bi("Restore saved translation", "恢复本地译文"),
+      run: async () => {
+        const status = await restoreReader(reader, { manual: true });
+        if (hasOverlay(reader)) return;
+        const pending = status === "pending";
+        new ztoolkit.ProgressWindow(config.addonName)
+          .createLine({
+            text: pending
+              ? bi("Loading the saved translation…", "正在载入本地译文…")
+              : bi("No matching translation could be loaded.", "未能载入匹配的本地译文。"),
+            type: pending ? "default" : "fail",
+          })
+          .show(4000);
+      },
+    });
+  }
   if (refractOn() && translated) {
     rows.push(
+      ...formulaActions(reader),
       { label: bi("Font larger", "字号增大"), hint: "A+", run: () => adjust(reader, "font", 1) },
       { label: bi("Font smaller", "字号减小"), hint: "A-", run: () => adjust(reader, "font", -1) },
       { label: bi("Line spacing +", "行距增大"), run: () => adjust(reader, "line", 0.1) },
@@ -541,6 +562,11 @@ function toolbarRows(reader: any): MenuRow[] {
               .show(4000),
           );
         },
+      },
+      {
+        label: bi("Sync scrolling", "同步滚动"),
+        hint: scrollSyncEnabled() ? bi("On", "已开启") : bi("Off", "已关闭"),
+        run: () => toggleScrollSync(reader),
       },
       {
         // Only the paragraphs whose glossary entries have changed since they
@@ -862,6 +888,11 @@ function onViewMenu(event: any) {
     });
   }
   const block = contextBlock(reader);
+  if (refractOn()) {
+    for (const action of formulaActions(reader, block)) {
+      append({ label: bi("Prism: ", "棱镜：") + action.label, onCommand: action.run });
+    }
+  }
   if (block) {
     append({
       label: bi("Prism: edit this translation", "棱镜：编辑这段译文"),
