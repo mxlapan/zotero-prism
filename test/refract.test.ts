@@ -9,6 +9,7 @@ import {
   translateMissing,
   translateReader,
 } from "../src/modules/refract/fulltext";
+import { forgetDeleted } from "../src/modules/refract/saved";
 import { linkScroll } from "../src/modules/refract/scroll";
 import { loadFormulaMarks, markedFormula, readFormulaMarks, writeFormulaMarks } from "../src/modules/refract/formulaMarks";
 
@@ -32,6 +33,7 @@ const eventReader = { _instanceID: "tab", itemID: item.id };
 let tick = () => { throw new Error("unexpected wait"); };
 let reads = 0;
 const written = new Map<string, any>();
+const removed: string[] = [];
 
 Object.assign(globalThis, {
   PathUtils: { join: (...parts: string[]) => parts.join("/") },
@@ -40,6 +42,7 @@ Object.assign(globalThis, {
     exists: async () => true,
     readJSON: async (path: string) => written.get(path),
     writeJSON: async (path: string, data: unknown) => { written.set(path, JSON.parse(JSON.stringify(data))); },
+    remove: async (path: string) => { removed.push(path); },
     readUTF8: async () => {
       reads++;
       return JSON.stringify(saved);
@@ -286,4 +289,23 @@ function checkScroll() {
   assert.equal(originals(), "Microbes,Where,The");
   assert.equal(missingCount(reader), 0);
   console.log("PASS  a mark undone after translating again leaves a paragraph that can be translated");
+
+  /* Items deleted for good, as Zotero reports them. */
+  const keptMarks = () => Object.keys(written.get("test/prism/formulas.json")).sort().join();
+  writeFormulaMarks(item, "first", [mark]);
+  await new Promise((done) => setTimeout(done, 5));
+  assert.equal(keptMarks(), "1-OTHER,1-TESTPDF1");
+  await forgetDeleted([11, 12, 13], {
+    11: { libraryID: 1, key: "TESTPDF1", storageDeleteLog: true },
+    12: { libraryID: 2, key: "NOTE2345" },
+    13: { libraryID: 1, key: "../OTHER" },
+  });
+  assert.deepEqual(removed, ["test/prism/translations/1-TESTPDF1.json", "test/prism/translations/2-NOTE2345.json"]);
+  assert.equal(keptMarks(), "1-OTHER");
+  removed.length = 0;
+  await forgetDeleted([14, 15], { 14: {}, skipSelect: true });
+  await forgetDeleted([16], undefined as any);
+  assert.deepEqual(removed, []);
+  assert.equal(keptMarks(), "1-OTHER");
+  console.log("PASS  deleted items lose their translation and marks, and nothing goes without a key");
 })();

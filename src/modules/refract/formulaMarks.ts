@@ -8,7 +8,7 @@
  */
 
 import { JSONStore } from "../../utils/store";
-import type { Block } from "./saved";
+import type { Block, ItemRef } from "./saved";
 
 /** A single click or drag is one undo step. Coordinates are in PDF space. */
 export interface FormulaMark {
@@ -16,7 +16,7 @@ export interface FormulaMark {
   boxes: Block["box"][];
 }
 
-type Attachment = Pick<Zotero.Item, "libraryID" | "key"> | null;
+type Attachment = ItemRef | null;
 
 const store = new JSONStore<Record<string, { fingerprint: string; marks: FormulaMark[] }>>(
   "formulas",
@@ -49,6 +49,16 @@ export function writeFormulaMarks(item: Attachment, fingerprint: string, marks: 
   store.set(marks.length ? { ...others, [entryOf(item)]: { fingerprint, marks } } : others);
   void store.flush();
   return true;
+}
+
+export async function forgetFormulaMarks(items: ItemRef[]) {
+  await loadFormulaMarks();
+  const entries = { ...store.get() };
+  const marked = items.map(entryOf).filter((entry) => entry in entries);
+  if (!marked.length) return;
+  for (const entry of marked) delete entries[entry];
+  store.set(entries);
+  await store.flush();
 }
 
 /**

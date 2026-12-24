@@ -403,6 +403,15 @@ for (const [path, source] of sources) {
 }
 ok("no local function is left uncalled", deadLocals.length === 0, deadLocals.join(", "));
 
+/* What is kept for a paper goes when the paper is deleted for good. In the
+   trash it can still be restored, and hand edits cannot be made again. */
+const cleanup = /if \(([^{]*)\) \{\s*void forgetDeleted\(/.exec(strip(hooksSource))?.[1] ?? "";
+ok(
+  "saved translations are cleaned up on deletion, not on trashing",
+  /event === "delete"/.test(cleanup) && !/trash/.test(cleanup),
+  cleanup,
+);
+
 /* ------------------------------------------------------------- settings ---
    A preference the code reads but no pane can set is a feature only its author
    can use: `refract.sourceLang` had a default, a reader and no control, and the

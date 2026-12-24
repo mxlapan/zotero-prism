@@ -6,6 +6,7 @@
  * One JSON file per attachment, under `<data dir>/prism/translations/`.
  */
 
+import { forgetFormulaMarks } from "./formulaMarks";
 import type { Paragraph } from "./layout";
 import type { TermNote } from "./notes";
 
@@ -50,7 +51,10 @@ export interface SavedTranslation {
   notes?: TermNote[];
 }
 
-async function pathFor(item: Zotero.Item): Promise<string> {
+/** What identifies an attachment, also once it no longer exists. */
+export type ItemRef = Pick<Zotero.Item, "libraryID" | "key">;
+
+async function pathFor(item: ItemRef): Promise<string> {
   const dir = PathUtils.join(Zotero.DataDirectory.dir, "prism", "translations");
   await IOUtils.makeDirectory(dir, { ignoreExisting: true, createAncestors: true });
   return PathUtils.join(dir, `${item.libraryID}-${item.key}.json`);
@@ -79,12 +83,33 @@ export async function saveTranslation(item: Zotero.Item, data: SavedTranslation)
   }
 }
 
-export async function forgetTranslation(item: Zotero.Item) {
+export async function forgetTranslation(item: ItemRef) {
   try {
     await IOUtils.remove(await pathFor(item), { ignoreAbsent: true });
   } catch (e) {
     Zotero.debug(`[Prism] could not remove the saved translation of ${item.key}: ${e}`);
   }
+}
+
+/**
+ * Remove what was kept for items that have been deleted for good: the file
+ * holds the whole text of the paper, and nothing can open it any more. Not
+ * for items in the trash, which can come back with their corrections.
+ *
+ * The items are gone by the time the "delete" event arrives, so they are known
+ * only by what Zotero sends along. The key becomes part of a path: anything
+ * that does not look like one is left alone.
+ */
+export async function forgetDeleted(ids: Array<string | number>, extraData: Record<string, any>) {
+  const items = ids
+    .map((id) => extraData?.[id])
+    .filter(
+      (data): data is ItemRef =>
+        Number.isInteger(data?.libraryID) && /^[A-Z0-9]{8}$/.test(String(data?.key)),
+    );
+  if (!items.length) return;
+  for (const item of items) await forgetTranslation(item);
+  await forgetFormulaMarks(items);
 }
 
 /**

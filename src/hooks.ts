@@ -31,6 +31,7 @@ import { scheduleWatches, stopWatches } from "./modules/beam/watchlist";
 import { clearQuickFilter } from "./modules/spectrum/organise";
 import { maybeAutoTranslate } from "./modules/refract/metadata";
 import { annotationsChanged } from "./modules/refract/fulltext";
+import { forgetDeleted } from "./modules/refract/saved";
 import { destroyPanel } from "./modules/lens/panel";
 import { registerPrefsPane, onPrefsLoad } from "./modules/prefsPane";
 import { getItem, toRegularItem } from "./utils/item";
@@ -166,13 +167,20 @@ const observer = {
     event: string,
     type: string,
     ids: Array<string | number>,
-    _extraData: Record<string, any>,
+    extraData: Record<string, any>,
   ) => {
     if (!addon.data.alive) return;
     try {
       // A highlight drawn, recoloured or deleted shows on an open translation.
       if (type === "item" && ["add", "modify", "delete", "trash"].includes(event)) {
         annotationsChanged();
+      }
+      // Deleted for good; an item moved to the trash is a "trash" event. Not
+      // awaited: Zotero waits for its observers before it goes on.
+      if (type === "item" && event === "delete") {
+        void forgetDeleted(ids, extraData).catch((e) =>
+          Zotero.debug(`[Prism] could not clean up after deleted items: ${e}`),
+        );
       }
       if (type === "item" && event === "add") {
         const items = ids
