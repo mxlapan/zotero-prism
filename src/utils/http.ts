@@ -48,6 +48,7 @@ export type FailureKind =
   | "quota"
   | "rate"
   | "model"
+  | "parameter"
   | "context"
   | "address"
   | "rejected"
@@ -98,6 +99,14 @@ export function classifyHTTP(status: number, body: string): FailureKind {
   if (/context.?(length|window)|maximum context|too many tokens|prompt is too long|input is too long|exceeds?.{0,20}(limit|length)|上下文|过长/i.test(text)) {
     return "context";
   }
+  // Before the model check: "`temperature` is deprecated for this model" names
+  // a model too, and used to be reported as a wrong model name.
+  if (
+    (status === 400 || status === 422) &&
+    /\b(temperature|top_p|top_k|max_(completion_)?tokens|reasoning_effort|enable_thinking|thinking|output_config|effort)\b/i.test(text)
+  ) {
+    return "parameter";
+  }
   if (/model/i.test(text) && /not.?(exist|found|support|available)|does not exist|invalid|unknown|no such|不存在|无效|不支持|未开通/i.test(text)) {
     return "model";
   }
@@ -143,6 +152,10 @@ export function failureText(kind: FailureKind, host: string): string {
     model: [
       "The model does not exist or is not available to this key. Check the model name in Settings.",
       "模型不存在，或当前密钥无权使用该模型。请在设置中检查模型名称。",
+    ],
+    parameter: [
+      "The model does not accept one of the request parameters.",
+      "模型不接受请求中的某项参数。",
     ],
     context: [
       "The input exceeds the model's context length. Use a model with a longer context or reduce the input.",

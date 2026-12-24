@@ -39,6 +39,18 @@ export interface ChatOptions {
   onToken?: (delta: string, whole: string) => void;
   /** force a transport regardless of the configured default */
   transport?: "auto" | "api" | "bridge";
+  /**
+   * "low" for work that gains nothing from a chain of thought, such as
+   * translation: thinking is switched off, or turned down where it cannot be,
+   * on the models whose parameter for it is known (see `lowReasoning`).
+   */
+  reasoning?: "low";
+  /**
+   * Called when the answer was cut off at the max-tokens limit. The note that
+   * otherwise ends such an answer is left out: a caller that parses the answer
+   * would take it for content.
+   */
+  onTruncated?: () => void;
 }
 
 export interface ProviderProfile {
@@ -184,21 +196,21 @@ export function isConfigured(): boolean {
 }
 
 /**
- * Run a chat completion. Streams through `onToken` when the transport and the
- * user's preferences allow it, and always resolves with the full answer.
- */
-/**
  * Every AI feature funnels through `chat`, so this is the one place that knows
  * a key is missing. It used to throw the bare string "PRISM_NO_KEY", which only
  * the chat panel recognised — everywhere else (AI outline, AI annotate, claim
  * matrix, annotation explain, AI translation) that opaque token was what the
  * user saw. The message is readable now; the `code` is what callers match on.
  */
-function maxTokensText(): string {
-  return bi(
-    "The model reached max_tokens during reasoning and produced no answer. Increase Max tokens in Settings → Prism → AI.",
-    "模型在推理阶段已达到 max_tokens 上限，未生成回答。请在「设置 → Prism → AI」中调大最大 tokens。",
+export function maxTokensError(): Error {
+  const error = new Error(
+    bi(
+      "The model reached max_tokens during reasoning and produced no answer. Increase Max tokens in Settings → Prism → AI.",
+      "模型在推理阶段已达到 max_tokens 上限，未生成回答。请在「设置 → Prism → AI」中调大最大 tokens。",
+    ),
   );
+  (error as any).code = "PRISM_MAX_TOKENS";
+  return error;
 }
 
 /**
@@ -240,6 +252,89 @@ export function noKeyError(): Error {
   return error;
 }
 
+/* ------------------------------------------------------ request parameters */
+
+/** A request field a model may refuse, and that can be left out. */
+type Optional = "temperature" | "max_tokens" | "reasoning";
+
+/**
+ * What each model has refused so far, by endpoint and model name. Newer models
+ * (Claude since 4.7, OpenAI's reasoning models) answer any temperature but
+ * their default with a 400, and which ones do changes with every release and
+ * every relay — so it is learnt from the refusal rather than listed here.
+ */
+const refused = new Map<string, Set<Optional>>();
+
+/**
+ * The fields that keep a model from thinking at length, or null where none is
+ * known. The switch has no common name: DeepSeek, Doubao, GLM and Kimi take
+ * `thinking`, Qwen and SiliconFlow `enable_thinking`, OpenAI an effort. Claude
+ * 5 models refuse to have thinking disabled and take a lower effort instead;
+ * earlier ones do not think unless asked to.
+ */
+export function lowReasoning(
+  provider: string,
+  baseURL: string,
+  model: string,
+): Record<string, unknown> | null {
+  const name = model.toLowerCase();
+  if (provider === "anthropic") {
+    const major = Number(/claude-[a-z]+-(\d+)/.exec(name)?.[1] ?? 0);
+    return major >= 5 ? { output_config: { effort: "low" } } : null;
+  }
+  if (/siliconflow|dashscope|aliyuncs/i.test(baseURL) || /qwen/.test(name)) {
+    return { enable_thinking: false };
+  }
+  if (/deepseek|doubao|glm|kimi/.test(name)) return { thinking: { type: "disabled" } };
+  if (/(^|\/)(gpt-[5-9]|o[1-9])/.test(name)) return { reasoning_effort: "low" };
+  return null;
+}
+
+/** The field a 400 is about, among the ones that were sent. */
+export function refusedField(error: unknown, sent: Optional[]): Optional | null {
+  if (!(error instanceof HTTPError) || ![400, 422].includes(error.status)) return null;
+  const body = error.body;
+  if (sent.includes("temperature") && /temperature/i.test(body)) return "temperature";
+  // Only when the replacement is named: "max_tokens is too large" is about the
+  // value, and leaving the limit out would hide that from the user.
+  if (sent.includes("max_tokens") && /max_completion_tokens/i.test(body)) return "max_tokens";
+  // Prism adds this one unasked, so any refusal it might have caused is tried
+  // again without it, whether or not the message names it.
+  if (sent.includes("reasoning") && !["auth", "quota", "context"].includes(error.kind)) {
+    return "reasoning";
+  }
+  return null;
+}
+
+/**
+ * Send a request, leaving out what the model refuses. `run` gets the fields to
+ * omit; what turned out to be refused is remembered once a request without it
+ * has gone through, so a failure with another cause teaches nothing.
+ */
+async function withoutRefused<T>(
+  key: string,
+  optional: Optional[],
+  run: (omit: Set<Optional>) => Promise<T>,
+): Promise<T> {
+  const omit = new Set(refused.get(key));
+  for (;;) {
+    try {
+      const result = await run(omit);
+      if (omit.size) refused.set(key, new Set([...(refused.get(key) || []), ...omit]));
+      return result;
+    } catch (e) {
+      const field = refusedField(e, optional.filter((name) => !omit.has(name)));
+      if (!field) throw e;
+      Zotero.debug(`[Prism] ${key} refused ${field}; sending without it`);
+      omit.add(field);
+    }
+  }
+}
+
+/**
+ * Run a chat completion. Streams through `onToken` when the transport and the
+ * user's preferences allow it, and always resolves with the full answer.
+ */
 export async function chat(
   messages: ChatMessage[],
   options: ChatOptions = {},
@@ -272,44 +367,55 @@ export async function chat(
   const maxTokens = options.maxTokens ?? Number(getPref("lens.maxTokens", 4096));
   const stream = getPref<boolean>("lens.stream", true) && !!options.onToken;
   const url = chatEndpoint();
+  const reasoning =
+    options.reasoning === "low" ? lowReasoning(profile.provider, profile.baseURL, model) : null;
+  const optional: Optional[] = ["temperature"];
+  if (profile.provider !== "anthropic") optional.push("max_tokens");
+  if (reasoning) optional.push("reasoning");
+  const key = `${url} ${model}`;
 
-  const body =
-    profile.provider === "anthropic"
-      ? (() => {
-          const { system, messages: rest } = toAnthropicMessages(messages);
-          return JSON.stringify({
-            model,
-            system: system || undefined,
-            messages: rest,
-            max_tokens: maxTokens,
-            temperature,
-            stream,
-          });
-        })()
-      : JSON.stringify({
-          model,
-          messages: toOpenAIMessages(messages),
-          temperature,
-          max_tokens: maxTokens,
-          stream,
-        });
+  const bodyWithout = (omit: Set<Optional>) => {
+    const common = {
+      model,
+      ...(omit.has("temperature") ? {} : { temperature }),
+      ...(reasoning && !omit.has("reasoning") ? reasoning : {}),
+      stream,
+    };
+    if (profile.provider === "anthropic") {
+      const { system, messages: rest } = toAnthropicMessages(messages);
+      return JSON.stringify({
+        ...common,
+        system: system || undefined,
+        messages: rest,
+        max_tokens: maxTokens,
+      });
+    }
+    return JSON.stringify({
+      ...common,
+      messages: toOpenAIMessages(messages),
+      [omit.has("max_tokens") ? "max_completion_tokens" : "max_tokens"]: maxTokens,
+    });
+  };
 
   if (!stream) {
-    const { text } = await request("POST", url, {
-      headers: headers(),
-      body,
-      signal: options.signal,
-      timeout: 900_000,
-    });
+    const { text } = await withoutRefused(key, optional, (omit) =>
+      request("POST", url, {
+        headers: headers(),
+        body: bodyWithout(omit),
+        signal: options.signal,
+        timeout: 900_000,
+      }),
+    );
     let answer = extractWhole(text, profile.provider);
     // Streaming already refuses an empty answer; this path used to hand "" to
     // callers that then wrote it into a note.
     if (!answer.trim() && !options.signal?.aborted) {
-      throw stopReason(text, profile.provider)
-        ? new Error(maxTokensText())
-        : notAnAnswer(text, url);
+      throw stopReason(text, profile.provider) ? maxTokensError() : notAnAnswer(text, url);
     }
-    if (answer && stopReason(text, profile.provider)) answer += truncationNote();
+    if (answer && stopReason(text, profile.provider)) {
+      if (options.onTruncated) options.onTruncated();
+      else answer += truncationNote();
+    }
     options.onToken?.(answer, answer);
     return answer;
   }
@@ -317,28 +423,33 @@ export async function chat(
   let answer = "";
   let carry = "";
   let truncated = false;
-  const raw = await streamPost(url, {
-    headers: headers(),
-    body,
-    signal: options.signal,
-    timeout: 900_000,
-    onChunk: (delta) => {
-      carry += delta;
-      // keep the trailing partial event in `carry` until it completes
-      const boundary = carry.lastIndexOf("\n");
-      if (boundary < 0) return;
-      const ready = carry.slice(0, boundary);
-      carry = carry.slice(boundary + 1);
-      for (const payload of parseSSE(ready)) {
-        if (payload === "[DONE]") continue;
-        if (stopReason(payload, profile.provider)) truncated = true;
-        const piece = extractDelta(payload, profile.provider);
-        if (piece) {
-          answer += piece;
-          options.onToken?.(piece, answer);
-        }
+  const onChunk = (delta: string) => {
+    carry += delta;
+    // keep the trailing partial event in `carry` until it completes
+    const boundary = carry.lastIndexOf("\n");
+    if (boundary < 0) return;
+    const ready = carry.slice(0, boundary);
+    carry = carry.slice(boundary + 1);
+    for (const payload of parseSSE(ready)) {
+      if (payload === "[DONE]") continue;
+      if (stopReason(payload, profile.provider)) truncated = true;
+      const piece = extractDelta(payload, profile.provider);
+      if (piece) {
+        answer += piece;
+        options.onToken?.(piece, answer);
       }
-    },
+    }
+  };
+  const raw = await withoutRefused(key, optional, (omit) => {
+    // The body of a refused request arrives as a chunk as well.
+    carry = "";
+    return streamPost(url, {
+      headers: headers(),
+      body: bodyWithout(omit),
+      signal: options.signal,
+      timeout: 900_000,
+      onChunk,
+    });
   });
   if (carry.trim()) {
     for (const payload of parseSSE(carry)) {
@@ -353,9 +464,10 @@ export async function chat(
   }
   if (!answer.trim()) {
     if (options.signal?.aborted) return answer;
-    throw truncated ? new Error(maxTokensText()) : notAnAnswer(raw, url);
+    throw truncated ? maxTokensError() : notAnAnswer(raw, url);
   }
-  if (truncated) {
+  if (truncated && options.onTruncated) options.onTruncated();
+  else if (truncated) {
     answer += truncationNote();
     options.onToken?.("", answer);
   }
@@ -465,7 +577,9 @@ export async function testConnection(): Promise<{
   try {
     const reply = await chat(
       [{ role: "user", content: "Reply with the single word: ready" }],
-      { maxTokens: 16, temperature: 0, transport: "api" },
+      // Room to think first: 16 tokens were gone before a reasoning model had
+      // written a word, and a working setup was reported as a failure.
+      { maxTokens: 1024, temperature: 0, transport: "api", reasoning: "low" },
     );
     return {
       ok: true,

@@ -1320,8 +1320,8 @@ export const ENGINES: Engine[] = [
     },
     help: {
       text: [
-        "Uses the chat model set in the AI tab — no separate key here.",
-        "使用「AI」标签页中配置的对话模型，此处无需单独填写密钥。",
+        "Uses the chat model set in the AI tab — no separate key here. Thinking is switched off or turned down where the model allows it.",
+        "使用「AI」标签页中配置的对话模型，此处无需单独填写密钥。翻译时会在模型支持的情况下关闭或减少思考。",
       ],
     },
     batch: 12,
@@ -1343,7 +1343,7 @@ export const ENGINES: Engine[] = [
             content: `Translate each numbered block into ${ctx.to}. Return the blocks in the same order and with the same <<n>> markers, nothing else.\n\n${numbered}`,
           },
         ],
-        { temperature: 0.1, transport: "api" },
+        { temperature: 0.1, transport: "api", reasoning: "low" },
       );
       const out: string[] = new Array(texts.length).fill("");
       const pattern = /<<(\d+)>>\s*([\s\S]*?)(?=\n?<<\d+>>|$)/g;
@@ -1651,7 +1651,7 @@ async function runEngine(
         const kind = (e as any)?.kind;
         if (kind === "timeout") timeouts++;
         if (
-          ["auth", "quota", "address", "model", "unreachable", "certificate"].includes(kind) ||
+          ["auth", "quota", "address", "model", "parameter", "unreachable", "certificate"].includes(kind) ||
           (kind === "timeout" && timeouts >= 2) ||
           /40[13]|unauthor|invalid/i.test(errorText(e))
         ) {
