@@ -1,4 +1,13 @@
-import { clearPref, getJSONPref, setJSONPref } from "../../utils/prefs";
+/**
+ * The parts of a paper the user marked as formulas, which are not translated.
+ *
+ * Kept apart from the translation, so that removing it or translating again
+ * leaves the marks alone. One file, `<data dir>/prism/formulas.json`, with an
+ * entry per attachment. Boxes only fit the file they were measured on: marks
+ * on another version of the PDF are ignored, and replaced by the next one made.
+ */
+
+import { JSONStore } from "../../utils/store";
 import type { Block } from "./saved";
 
 /** A single click or drag is one undo step. Coordinates are in PDF space. */
@@ -7,17 +16,25 @@ export interface FormulaMark {
   boxes: Block["box"][];
 }
 
-export function formulaKey(item: Pick<Zotero.Item, "libraryID" | "key"> | null, fingerprint: string) {
-  if (!item?.key || !fingerprint) return "";
-  return `refract.formulaMarks.v1.${item.libraryID}.${item.key}.${fingerprint}`;
+type Attachment = Pick<Zotero.Item, "libraryID" | "key"> | null;
+
+const store = new JSONStore<Record<string, { fingerprint: string; marks: FormulaMark[] }>>(
+  "formulas",
+  {},
+);
+let loading: Promise<unknown> | undefined;
+
+/** Has to have finished before any mark is read. */
+export async function loadFormulaMarks(): Promise<void> {
+  await (loading ??= store.load());
 }
 
-/** Kept apart from the translation so a fresh layout pass can skip these blocks. */
-export function readFormulaMarks(key: string): FormulaMark[] {
-  if (!key) return [];
-  const marks = getJSONPref<FormulaMark[]>(key, []);
-  if (!Array.isArray(marks)) return [];
-  return marks.filter(
+const entryOf = (item: NonNullable<Attachment>) => `${item.libraryID}-${item.key}`;
+
+export function readFormulaMarks(item: Attachment, fingerprint: string): FormulaMark[] {
+  const entry = item && fingerprint ? store.get()[entryOf(item)] : undefined;
+  if (entry?.fingerprint !== fingerprint || !Array.isArray(entry.marks)) return [];
+  return entry.marks.filter(
     (mark) =>
       Number.isInteger(mark?.page) &&
       Array.isArray(mark.boxes) &&
@@ -25,9 +42,13 @@ export function readFormulaMarks(key: string): FormulaMark[] {
   );
 }
 
-export function writeFormulaMarks(key: string, marks: FormulaMark[]) {
-  if (marks.length) setJSONPref(key, marks);
-  else clearPref(key);
+/** False when the PDF cannot be told apart from another, and nothing was kept. */
+export function writeFormulaMarks(item: Attachment, fingerprint: string, marks: FormulaMark[]): boolean {
+  if (!item?.key || !fingerprint) return false;
+  const { [entryOf(item)]: _previous, ...others } = store.get();
+  store.set(marks.length ? { ...others, [entryOf(item)]: { fingerprint, marks } } : others);
+  void store.flush();
+  return true;
 }
 
 /**

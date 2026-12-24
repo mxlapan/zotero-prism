@@ -10,7 +10,7 @@ import {
   translateReader,
 } from "../src/modules/refract/fulltext";
 import { linkScroll } from "../src/modules/refract/scroll";
-import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks } from "../src/modules/refract/formulaMarks";
+import { loadFormulaMarks, markedFormula, readFormulaMarks, writeFormulaMarks } from "../src/modules/refract/formulaMarks";
 
 const prefs = new Map<string, unknown>();
 const overlays = new Map<string, any>();
@@ -38,6 +38,7 @@ Object.assign(globalThis, {
   IOUtils: {
     makeDirectory: async () => {},
     exists: async () => true,
+    readJSON: async (path: string) => written.get(path),
     writeJSON: async (path: string, data: unknown) => { written.set(path, JSON.parse(JSON.stringify(data))); },
     readUTF8: async () => {
       reads++;
@@ -105,19 +106,32 @@ function checkScroll() {
 
 (globalThis as any).__testsDone = (async () => {
   checkScroll();
-  const key = formulaKey(item, "first");
+  const unexpected = tick;
+  tick = () => {}; // the store saves on a timer
+  const before = [{ page: 2, boxes: [[1, 2, 3, 4]] }, { page: 2, boxes: [[1, 2, 3, null]] }];
+  written.set("test/prism/formulas.json", { "1-OTHER": { fingerprint: "o", marks: before } });
+  await loadFormulaMarks();
+  const other = { ...item, key: "OTHER" };
+  assert.deepEqual(readFormulaMarks(other, "o"), before.slice(0, 1));
   const mark = { page: 1, boxes: [[0, 0, 20, 10], [0, 10, 20, 20]] as [number, number, number, number][] };
-  writeFormulaMarks(key, [mark]);
-  const stored = readFormulaMarks(key);
+  assert.equal(writeFormulaMarks(item, "first", [mark]), true);
+  assert.equal(writeFormulaMarks(item, "", [mark]), false);
+  const stored = readFormulaMarks(item, "first");
   assert.deepEqual(stored, [mark]);
   assert.equal(markedFormula(stored, 1, [1, 1, 19, 10]), true);
   assert.equal(markedFormula(stored, 1, [0, 10, 20, 20]), true);
   assert.equal(markedFormula(stored, 1, [0, 19, 20, 30]), false);
   assert.equal(markedFormula(stored, 0, [1, 1, 19, 10]), false);
-  assert.deepEqual(readFormulaMarks(formulaKey(item, "changed")), []);
-  assert.deepEqual(readFormulaMarks(formulaKey({ ...item, libraryID: 2 }, "first")), []);
-  writeFormulaMarks(key, []);
-  assert.deepEqual(readFormulaMarks(key), []);
+  assert.deepEqual(readFormulaMarks(item, "changed"), []);
+  assert.deepEqual(readFormulaMarks({ ...item, libraryID: 2 }, "first"), []);
+  await new Promise((done) => setTimeout(done, 5));
+  assert.deepEqual(written.get("test/prism/formulas.json")["1-TESTPDF1"], { fingerprint: "first", marks: [mark] });
+  writeFormulaMarks(item, "first", []);
+  assert.deepEqual(readFormulaMarks(item, "first"), []);
+  await new Promise((done) => setTimeout(done, 5));
+  assert.deepEqual(Object.keys(written.get("test/prism/formulas.json")), ["1-OTHER"]);
+  assert.ok(![...prefs.keys()].some((name) => name.includes("formula")));
+  tick = unexpected;
   console.log("PASS  formula regions survive layout shifts, spare neighbours and undo together");
 
   const enabled = "extensions.zotero.prism.refract.restoreTranslation";

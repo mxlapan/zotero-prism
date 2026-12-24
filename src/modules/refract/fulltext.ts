@@ -42,7 +42,13 @@ import { rectIn } from "../lens/resultPanel";
 import { escapeHTML, splitSentences } from "../../utils/text";
 import { pageText, pdfApp, pdfDocument, pdfReady, pageViews, unwrap } from "../../utils/reader";
 import { openProgress, showFailure } from "../../utils/progress";
-import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks, type FormulaMark } from "./formulaMarks";
+import {
+  loadFormulaMarks,
+  markedFormula,
+  readFormulaMarks,
+  writeFormulaMarks,
+  type FormulaMark,
+} from "./formulaMarks";
 import { linkScroll, scrollSyncEnabled } from "./scroll";
 import { pickFormulaBlocks } from "./formulaPicker";
 import { revealNotes } from "../../utils/item";
@@ -232,7 +238,8 @@ async function collect(
   const skipReferences = getPref<boolean>("refract.skipReferences", true);
   const skipCaptions = getPref<boolean>("refract.skipCaptions", false);
   const keepFormulas = getPref<boolean>("refract.keepFormulas", true);
-  const marks = readFormulaMarks(formulaKey(attachmentOf(reader), fingerprintOf(viewer)));
+  await loadFormulaMarks();
+  const marks = readFormulaMarks(attachmentOf(reader), fingerprintOf(viewer));
   const bodyOnly = getPref<boolean>("refract.bodyOnly", true);
   // The reference list runs from wherever it starts to the end of the paper.
   const state = { inReferences: false };
@@ -529,7 +536,7 @@ function attach(reader: any, overlay: Overlay) {
   const viewer = app(reader);
   const doc = viewerDoc(reader);
   if (!doc) return;
-  overlay.formulaMarks = readFormulaMarks(formulaKey(attachmentOf(reader), overlay.fingerprint));
+  overlay.formulaMarks = readFormulaMarks(attachmentOf(reader), overlay.fingerprint);
   injectCSS(doc);
   wire(reader, doc);
 
@@ -1318,18 +1325,12 @@ export function contextBlock(reader: any): BlockRef | null {
 /** Apply a mark without rewriting the saved translation or its hand edits. */
 function changeFormulaMarks(reader: any, overlay: Overlay, mark?: FormulaMark) {
   if (overlay !== overlayFor(reader) || overlay.cancelled || reader._isTabClosed) return;
-  const key = formulaKey(attachmentOf(reader), overlay.fingerprint);
-  if (!key) {
-    showFailure(bi("Could not identify the PDF.", "无法识别当前 PDF，未保存标记。"));
-    return;
-  }
-  const marks = readFormulaMarks(key);
+  const attachment = attachmentOf(reader);
+  const marks = readFormulaMarks(attachment, overlay.fingerprint);
   if (mark) marks.push(mark);
   else if (!marks.pop()) return;
-  try {
-    writeFormulaMarks(key, marks);
-  } catch (error) {
-    showFailure(error, bi("Save formula marks", "保存公式标记"));
+  if (!writeFormulaMarks(attachment, overlay.fingerprint, marks)) {
+    showFailure(bi("Could not identify the PDF; the mark was not saved.", "无法识别当前 PDF，未保存标记。"));
     return;
   }
   const before = missingCount(reader);
@@ -1940,6 +1941,7 @@ export async function restoreReader(reader: any, { manual = false } = {}) {
   try {
     const saved = await loadSaved(attachment);
     if (!saved?.pages.length) return;
+    await loadFormulaMarks();
     const viewer = await viewerFor(reader);
     if (!viewer || overlayFor(reader) || reader.itemID !== attachment.id) return;
     if (reader._isTabClosed || reader._isUninitialized || !addon.data.alive) return;

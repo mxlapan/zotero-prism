@@ -287,6 +287,7 @@ ${await P.fullText()}
 | `<数据目录>/prism/references.json` | 参考文献缓存 |
 | `<数据目录>/prism/citations.json` `ranks.json` `translation-cache.json` | 被引、分区与翻译缓存 |
 | `<数据目录>/prism/glossary.json` | 术语库 |
+| `<数据目录>/prism/formulas.json` | 手动标记的公式区域 |
 | Zotero 同步设置 | 标注颜色命名 |
 | 条目的 Extra 字段 | `prism-rating` / `prism-read` |
 
