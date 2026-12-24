@@ -2177,7 +2177,10 @@ export function toggleScrollSync(reader: any) {
   if (enabled) overlayFor(reader)?.scrollLink?.align();
 }
 
-/** Apply a profile choice only once there is a translation to compare. */
+/**
+ * Open the original alongside when that is how translations were last read,
+ * and keep the two panes together from then on.
+ */
 async function restoreComparison(reader: any, overlay: Overlay) {
   const internal = reader._internalReader;
   if (!overlay.pages.size || typeof internal?.toggleVerticalSplit !== "function") return;
@@ -2185,10 +2188,12 @@ async function restoreComparison(reader: any, overlay: Overlay) {
     !reader._isTabClosed && !reader._isUninitialized && reader._internalReader === internal;
   await internal._primaryView?.initializedPromise;
   if (!live()) return;
-  // With no explicit choice, keep the reader's own layout. Never replace a horizontal split.
-  const wanted = getPref<boolean | undefined>("refract.preferSideBySide");
-  if (wanted && !internal.splitType) internal.toggleVerticalSplit(true);
-  else if (wanted === false && internal.splitType === "vertical") internal.disableSplitView();
+  // Only ever opens one. A split that is there already was opened in this
+  // reader, by the user or by Zotero restoring it, and closing it because
+  // another paper's was closed would take it away in the middle of reading.
+  if (getPref<boolean>("refract.preferSideBySide", false) && !internal.splitType) {
+    internal.toggleVerticalSplit(true);
+  }
 
   const win = reader._iframeWindow;
   let previous = internal.splitType;

@@ -143,4 +143,29 @@ function checkScroll() {
   assert.equal(reads, 1);
   assert.equal(hasOverlay(reader), true);
   console.log("PASS  failed paint allows a retry and concurrent restores share a single read");
+
+  const preferred = "extensions.zotero.prism.refract.preferSideBySide";
+  const openedWith = async (preference: boolean | undefined, splitType: string | null) => {
+    overlays.clear();
+    prefs.delete(preferred);
+    if (preference !== undefined) prefs.set(preferred, preference);
+    const internal = {
+      splitType,
+      _primaryView: { initializedPromise: Promise.resolve() },
+      toggleVerticalSplit() { this.splitType = "vertical"; },
+      disableSplitView() { this.splitType = null; },
+    };
+    const split = { ...reader, _internalReader: internal };
+    (Zotero.Reader as any)._readers = [split];
+    await restoreReader(split);
+    await new Promise((done) => setTimeout(done, 5));
+    assert.equal(hasOverlay(split), true);
+    return internal.splitType;
+  };
+  assert.equal(await openedWith(true, null), "vertical");
+  assert.equal(await openedWith(false, null), null);
+  assert.equal(await openedWith(undefined, null), null);
+  assert.equal(await openedWith(false, "vertical"), "vertical");
+  assert.equal(await openedWith(true, "horizontal"), "horizontal");
+  console.log("PASS  the comparison is opened by preference, and an open split is never closed or replaced");
 })();
