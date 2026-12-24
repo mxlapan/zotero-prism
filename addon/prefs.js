@@ -85,6 +85,7 @@ pref("refract.cacheEnabled", true);
 pref("refract.restoreTranslation", true);
 pref("refract.glossary", true);
 pref("refract.glossaryReplace", true);
+pref("refract.termNotes", false);
 
 // ---------------------------------------------------------------- beam (new features)
 pref("beam.rhythmGoalMinutes", 45);

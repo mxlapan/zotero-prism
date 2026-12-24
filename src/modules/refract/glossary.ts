@@ -497,16 +497,26 @@ export function extractionMessages(text: string, language: string, known: string
   ];
 }
 
-/** Entries out of the model's answer, tolerating code fences and text around the JSON. */
+/**
+ * Entries out of the model's answer, tolerating code fences and text around
+ * the JSON. Of an answer cut off at the token limit, the entries that are whole
+ * are kept.
+ */
 export function parseExtracted(answer: string): TermInput[] {
   const start = answer.indexOf("[");
+  if (start < 0) return [];
   const end = answer.lastIndexOf("]");
-  if (start < 0 || end <= start) return [];
   let data: unknown;
   try {
     data = JSON.parse(answer.slice(start, end + 1));
   } catch {
-    return [];
+    data = (answer.slice(start).match(/\{[^{}]*\}/g) || []).flatMap((entry) => {
+      try {
+        return [JSON.parse(entry)];
+      } catch {
+        return [];
+      }
+    });
   }
   if (!Array.isArray(data)) return [];
   const seen = new Set<string>();

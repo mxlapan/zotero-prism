@@ -86,6 +86,7 @@ declare namespace _ZoteroTypes {
       "refract.restoreTranslation": boolean;
       "refract.glossary": boolean;
       "refract.glossaryReplace": boolean;
+      "refract.termNotes": boolean;
       "beam.rhythmGoalMinutes": number;
       "beam.review": boolean;
       "beam.reviewDaily": number;

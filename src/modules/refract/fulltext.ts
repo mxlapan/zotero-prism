@@ -11,8 +11,8 @@
 import { config } from "../../../package.json";
 import { getPref, setPref } from "../../utils/prefs";
 import { bi } from "../../utils/locale";
-import { engineByID, translateBatch } from "./engines";
-import { activeTerms, termSignature, termsIn } from "./glossary";
+import { engineByID, LANGUAGES, translateBatch } from "./engines";
+import { activeTerms, parseExtracted, termSignature, termsIn } from "./glossary";
 import {
   assembleUnits,
   flowIntoLines,
@@ -28,6 +28,7 @@ import {
 } from "./layout";
 import { contrast, inkFrom, parseHex, type Ink, type RGB } from "./ink";
 import { locateQuote, mapToTranslation, runsOf, type Mark } from "./marks";
+import { noteMessages, planNotes, withNotes, type NotePlan, type TermNote } from "./notes";
 import {
   carryEdits,
   forgetTranslation,
@@ -36,6 +37,7 @@ import {
   type Block,
 } from "./saved";
 import { editTranslation } from "./editor";
+import { chat } from "../lens/provider";
 import { rectIn } from "../lens/resultPanel";
 import { escapeHTML, splitSentences } from "../../utils/text";
 import { pageText, pdfApp, pdfDocument, pdfReady, pageViews, unwrap } from "../../utils/reader";
@@ -63,6 +65,10 @@ interface Overlay {
   markSig?: string;
   /** paragraphs no translation could be got for; they stay in the original */
   missing: Map<number, Block[]>;
+  /** explanations of the paper's terms, once they have been asked for */
+  notes?: TermNote[];
+  /** where the notes go in the translation as it stands */
+  notePlan?: NotePlan;
 }
 
 const OVERLAY_CSS = `
@@ -122,6 +128,8 @@ const OVERLAY_CSS = `
 }
 .prism-tr-tip[hidden] { display: none; }
 .prism-tr-tip-hint { margin-top: 6px; font-size: 11px; opacity: .6; }
+.prism-tr-tip-note { margin-top: 6px; }
+.prism-tr-note { opacity: .68; }
 .prism-tr-hl { background: color-mix(in srgb, var(--hl) 45%, transparent); border-radius: 2px; }
 .prism-tr-ul {
   text-decoration: underline 2px var(--ul);
@@ -393,6 +401,10 @@ export async function translateReader(
       into.set(entry.page, blocks);
     });
 
+    // Notes quote the wording of the translation they were made for.
+    if (previous?.notes && previous.engine === overlay.engine && previous.to === overlay.to) {
+      overlay.notes = previous.notes;
+    }
     carryEdits(overlay.pages, previous, overlay.missing);
     for (const blocks of overlay.pages.values()) separate(blocks);
     attach(reader, overlay);
@@ -408,6 +420,7 @@ export async function translateReader(
       type: incomplete ? "fail" : "success",
     });
     progress.startCloseTimer(incomplete ? 8000 : 2500);
+    if (getPref<boolean>("refract.termNotes", false) && !overlay.notes) await makeNotes(reader);
   } catch (e: any) {
     progress.changeLine({ text: `${bi("Failed: ", "失败：")}${e?.message || e}`, type: "fail" });
     progress.startCloseTimer(6000);
@@ -540,6 +553,7 @@ function renderPage(pageView: any, overlay: Overlay, doc: Document) {
   const paper = parseHex(colors?.background);
   layer.dataset.dark = paper && contrast(paper, [255, 255, 255]) > contrast(paper, [0, 0, 0]) ? "1" : "0";
   const marks = marksFor(overlay);
+  const notes = notesFor(overlay);
 
   const scale = pageView.viewport.scale || 1;
   const fontScale = Number(getPref("refract.fontSize", 15)) / 15;
@@ -577,13 +591,14 @@ function renderPage(pageView: any, overlay: Overlay, doc: Document) {
       .filter((line) => line.width > 4)
       .sort((a, b) => a.top - b.top);
 
+    const shown = withNotes(block.translated, notes?.inline.get(block), marks.get(block));
     if (lineRects.length) {
-      paintLines(doc, node, block, lineRects, rect, base, marks.get(block));
+      paintLines(doc, node, shown.text, lineRects, rect, base, shown.marks);
     } else {
       // No line geometry (shouldn't happen) — fall back to wrapped text.
       const flow = doc.createElement("div");
       flow.className = "prism-tr-flow";
-      fillRuns(doc, flow, block.translated, 0, marks.get(block));
+      fillRuns(doc, flow, shown.text, 0, shown.marks);
       flow.style.fontSize = `${base}px`;
       flow.style.lineHeight = String(lineHeight);
       node.append(flow);
@@ -776,7 +791,7 @@ interface Rect {
 function paintLines(
   doc: Document,
   node: HTMLElement,
-  block: Block,
+  translated: string,
   lineRects: Rect[],
   box: Rect,
   base: number,
@@ -784,7 +799,7 @@ function paintLines(
 ) {
   let size = base;
   let flowed = flowIntoLines(
-    block.translated,
+    translated,
     lineRects.map((line) => line.width / size),
   );
   // Chinese is shorter than English far more often than not, so this rarely
@@ -792,7 +807,7 @@ function paintLines(
   for (let step = 0; flowed.rest && step < 8; step++) {
     size *= 0.94;
     flowed = flowIntoLines(
-      block.translated,
+      translated,
       lineRects.map((line) => line.width / size),
     );
   }
@@ -807,7 +822,7 @@ function paintLines(
   const offsets: number[] = [];
   let cursor = 0;
   for (const line of flowed.lines) {
-    const at = block.translated.indexOf(line, cursor);
+    const at = translated.indexOf(line, cursor);
     const start = at >= 0 ? at : cursor;
     offsets.push(start);
     cursor = start + line.length;
@@ -859,6 +874,7 @@ function fillRuns(doc: Document, el: HTMLElement, text: string, offset: number, 
       span.classList.add("prism-tr-ul");
       span.style.setProperty("--ul", underline.color);
     }
+    if (run.marks.some((mark) => mark.kind === "note")) span.classList.add("prism-tr-note");
     el.append(span);
   }
 }
@@ -923,17 +939,23 @@ function hideTip(doc: Document | null) {
   if (tip) (tip as HTMLElement).hidden = true;
 }
 
-function showTip(doc: Document, block: Block, x: number, y: number) {
+function showTip(doc: Document, block: Block, notes: TermNote[], x: number, y: number) {
   const tip = tipNode(doc);
+  const explained = notes.map((note) => {
+    const line = doc.createElement("div");
+    line.className = "prism-tr-tip-note";
+    line.textContent = `${note.source}${bi(": ", "：")}${note.note}`;
+    return line;
+  });
   const text = doc.createElement("div");
-  text.textContent = block.original;
+  text.textContent = getPref<boolean>("refract.hoverOriginal", true) ? block.original : "";
   const hint = doc.createElement("div");
   hint.className = "prism-tr-tip-hint";
   hint.textContent =
     block.machine !== undefined
       ? bi("Edited by hand · double-click to edit again", "已手动修改 · 双击可再次编辑")
       : bi("Double-click to edit · Ctrl+click to see the original", "双击编辑译文 · Ctrl+点击透视原文");
-  tip.replaceChildren(text, hint);
+  tip.replaceChildren(text, ...explained, hint);
   tip.style.left = `${Math.min(x + 12, (doc.defaultView?.innerWidth || 800) - 480)}px`;
   tip.style.top = `${y + 16}px`;
   tip.hidden = false;
@@ -1009,8 +1031,11 @@ function wire(reader: any, doc: Document) {
     hot = node;
     hot?.classList.add("prism-tr-hot");
     const block = hit && blockOf(reader, hit);
-    if (block && getPref<boolean>("refract.hoverOriginal", true)) showTip(doc, block, x, y);
-    else hideTip(doc);
+    const overlay = shown();
+    const notes = (block && overlay && notesFor(overlay)?.hover.get(block)) || [];
+    if (block && (notes.length || getPref<boolean>("refract.hoverOriginal", true))) {
+      showTip(doc, block, notes, x, y);
+    } else hideTip(doc);
   };
   // Zotero keeps the selection itself; it is read back after every gesture
   // that can change it, and on every move while the button is down.
@@ -1200,6 +1225,7 @@ function textInside(node: HTMLElement, boxes: Rect[], pageView: any): string {
     let piece = "";
     const walker = doc.createTreeWalker(line, 4 /* NodeFilter.SHOW_TEXT */);
     for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      if (text.parentElement?.closest(".prism-tr-note")) continue; // not part of the translation
       const data = text.nodeValue || "";
       for (let i = 0; i < data.length; i++) {
         range.setStart(text, i);
@@ -1281,9 +1307,15 @@ function applyEdit(reader: any, ref: BlockRef, text: string) {
     block.machine = machine;
     block.translated = text;
   }
-  overlay.marks = undefined;
+  textChanged(overlay);
   restyleReader(reader);
   void persist(reader, overlay);
+}
+
+/** Marks and notes sit at positions in the translated text. */
+function textChanged(overlay: Overlay) {
+  overlay.marks = undefined;
+  overlay.notePlan = undefined;
 }
 
 /* ------------------------------------------------------------- glossary */
@@ -1423,7 +1455,7 @@ export async function updateForGlossary(reader: any): Promise<number> {
       });
       updated++;
     });
-    overlay.marks = undefined;
+    textChanged(overlay);
     restyleReader(reader);
     void persist(reader, overlay);
     const notes = [
@@ -1531,7 +1563,7 @@ export async function translateMissing(reader: any): Promise<number> {
       separate(merged);
       overlay.pages.set(page, merged);
     }
-    overlay.marks = undefined;
+    textChanged(overlay);
     restyleReader(reader);
     void persist(reader, overlay);
     progress.changeLine({
@@ -1550,6 +1582,85 @@ export async function translateMissing(reader: any): Promise<number> {
     progress.changeLine({ text: `${bi("Failed: ", "失败：")}${e?.message || e}`, type: "fail" });
     progress.startCloseTimer(8000);
     throw e;
+  }
+}
+
+/* ----------------------------------------------------------- term notes */
+
+/** Where the notes go in the open translation; null while they are off or not made. */
+function notesFor(overlay: Overlay): NotePlan | null {
+  if (!overlay.notes?.length || !getPref<boolean>("refract.termNotes", false)) return null;
+  overlay.notePlan ??= planNotes(blocksInOrder(overlay), overlay.notes);
+  return overlay.notePlan;
+}
+
+function blocksInOrder(overlay: Overlay): Block[] {
+  return [...overlay.pages.entries()].sort((a, b) => a[0] - b[0]).flatMap(([, blocks]) => blocks);
+}
+
+/** Whether the open translation shows its notes, has none yet, or has them switched off. */
+export function notesState(reader: any): "shown" | "none" | "off" {
+  if (!getPref<boolean>("refract.termNotes", false)) return "off";
+  return overlayFor(reader)?.notes ? "shown" : "none";
+}
+
+/** Show or hide the notes. Hiding and showing again asks nothing of the model. */
+export async function toggleNotes(reader: any): Promise<void> {
+  if (notesState(reader) === "shown") {
+    setPref("refract.termNotes", false);
+    restyleReader(reader);
+    return;
+  }
+  setPref("refract.termNotes", true);
+  if (overlayFor(reader)?.notes) restyleReader(reader);
+  else await makeNotes(reader);
+}
+
+/** One request for the whole paper; a failure is reported and leaves the translation as it is. */
+async function makeNotes(reader: any): Promise<void> {
+  const overlay = overlayFor(reader);
+  if (!overlay?.pages.size) return;
+  const progress = openProgress(bi("Explaining difficult terms…", "正在生成术语注释…"));
+  try {
+    const language = LANGUAGES.find((entry) => entry.code === overlay.to)?.label || overlay.to;
+    const answer = await chat(noteMessages(blocksInOrder(overlay), language), {
+      temperature: 0.1,
+      reasoning: "low",
+      // The entries before the cut are whole, and are used.
+      onTruncated: () => {},
+    });
+    if (overlay.cancelled) {
+      progress.startCloseTimer(1000);
+      return;
+    }
+    const notes = parseExtracted(answer).flatMap(({ source, target, note }) => {
+      const text = (note || "").replace(/[〔〕]/g, "").replace(/[。.]$/, "").trim();
+      return text ? [{ source, target, note: text }] : [];
+    });
+    if (!notes.length) {
+      throw new Error(
+        bi(
+          `The model returned no usable notes. Response begins: ${answer.slice(0, 120)}`,
+          `模型未返回可用的注释。返回内容开头：${answer.slice(0, 120)}`,
+        ),
+      );
+    }
+    overlay.notes = notes;
+    overlay.notePlan = undefined;
+    restyleReader(reader);
+    void persist(reader, overlay);
+    progress.changeLine({
+      text: bi(`Explained ${notes.length} term(s)`, `已为 ${notes.length} 个术语添加注释`),
+      progress: 100,
+      type: "success",
+    });
+    progress.startCloseTimer(3000);
+  } catch (e: any) {
+    progress.changeLine({
+      text: `${bi("Term notes failed: ", "术语注释生成失败：")}${e?.message || e}`,
+      type: "fail",
+    });
+    progress.startCloseTimer(8000);
   }
 }
 
@@ -1664,6 +1775,7 @@ async function persist(reader: any, overlay: Overlay) {
     savedAt: Date.now(),
     pages: [...overlay.pages.entries()],
     ...(overlay.missing.size ? { missing: [...overlay.missing.entries()] } : {}),
+    ...(overlay.notes ? { notes: overlay.notes } : {}),
   });
 }
 
@@ -1702,6 +1814,7 @@ export async function restoreReader(reader: any) {
       to: saved.to,
       fingerprint: saved.fingerprint || fingerprint,
       missing: new Map(saved.missing || []),
+      notes: saved.notes,
     };
     addon.data.refract.overlays.set(id, overlay);
     attach(reader, overlay);

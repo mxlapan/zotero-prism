@@ -16,7 +16,8 @@ export interface Mark {
   start: number;
   end: number;
   color: string;
-  kind: "highlight" | "underline";
+  /** "note" is not an annotation but an explanation put into the text (notes.ts) */
+  kind: "highlight" | "underline" | "note";
 }
 
 /** Letters and digits only, lower-cased, with a map back to the source index. */

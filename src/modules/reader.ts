@@ -20,6 +20,7 @@ import {
   editedCount,
   glossaryStale,
   missingCount,
+  notesState,
   hasOverlay,
   isComparing,
   isShowingOriginal,
@@ -28,6 +29,7 @@ import {
   toggleOriginal,
   translateReader,
   translateToNote,
+  toggleNotes,
   translateMissing,
   updateForGlossary,
 } from "./refract/fulltext";
@@ -536,6 +538,7 @@ function toolbarRows(reader: any): MenuRow[] {
     });
   }
   if (refractOn() && translated) {
+    const notes = notesState(reader);
     rows.push(
       { label: bi("Font larger", "字号增大"), hint: "A+", run: () => adjust(reader, "font", 1) },
       { label: bi("Font smaller", "字号减小"), hint: "A-", run: () => adjust(reader, "font", -1) },
@@ -559,6 +562,15 @@ function toolbarRows(reader: any): MenuRow[] {
         label: bi("Update for glossary", "按术语库更新译文"),
         hint: String(glossaryStale(reader) || ""),
         run: () => void updateForGlossary(reader).catch((e: any) => Zotero.debug(`[Prism] ${e}`)),
+      },
+      {
+        label:
+          notes === "shown"
+            ? bi("Hide term notes", "隐藏术语注释")
+            : notes === "none"
+              ? bi("Make term notes (AI)", "AI 生成术语注释")
+              : bi("Show term notes", "显示术语注释"),
+        run: () => void toggleNotes(reader),
       },
       { label: bi("Remove translation", "移除翻译"), run: () => removeTranslation(reader) },
     );

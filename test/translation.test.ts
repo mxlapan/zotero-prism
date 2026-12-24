@@ -1,7 +1,7 @@
 /**
  * GitHub #5: request parameters a model refuses, what an AI translation is
- * made of when something goes wrong, and paragraphs cut by a column break in
- * any script.
+ * made of when something goes wrong, paragraphs cut by a column break in any
+ * script, and term notes.
  */
 import { classifyHTTP, HTTPError } from "../src/utils/http";
 import { chat, lowReasoning, refusedField, testConnection } from "../src/modules/lens/provider";
@@ -16,8 +16,11 @@ import {
   type Paragraph,
   type Placed,
 } from "../src/modules/refract/layout";
+import { noteMessages, planNotes, withNotes } from "../src/modules/refract/notes";
+import { runsOf } from "../src/modules/refract/marks";
 import { carryEdits, type Block } from "../src/modules/refract/saved";
-import { missingCount, translateMissing } from "../src/modules/refract/fulltext";
+import { parseExtracted } from "../src/modules/refract/glossary";
+import { missingCount, notesState, translateMissing } from "../src/modules/refract/fulltext";
 
 const fails: string[] = [];
 const ok = (n: string, c: boolean, extra = "") => {
@@ -112,9 +115,49 @@ const lines = toParagraphs(toLines(runsFromTextContent({ items }), 612), 612);
 ok("no spaces at Japanese line ends", lines.length === 1 && !/\s/.test(lines[0].text), JSON.stringify(lines.map((p) => p.text)));
 ok("a space between scripts stays", joinContinuation("解析には", "CNN を用いた") === "解析には CNN を用いた");
 
+/* ---- term notes ---- */
 const block = (original: string, translated: string, extra: Partial<Block> = {}): Block => ({
   box: [0, 0, 1, 1], lines: [], original, translated, fontSize: 10, kind: "body", ...extra,
 });
+{
+  const heading = block("Priming effect", "激发效应", { kind: "heading" });
+  const first = block("Priming effects are strong. Necromass persists in soil.", "激发效应（PE）很强。残体在土壤中持续存在。");
+  const second = block("The priming effect and microbial necromass matter.", "激发效应与微生物残体碳都很重要。");
+  const plan = planNotes([heading, first, second], [
+    { source: "priming effect", target: "激发效应", note: "新碳输入促进旧碳分解" },
+    { source: "necromass", target: "坏死物质", note: "死亡生物体的残留" },
+    { source: "isotope", target: "同位素", note: "文中没有" },
+  ]);
+  ok("a note goes to the first paragraph of running text", !plan.inline.has(heading) && plan.inline.get(first)?.length === 1 && !plan.inline.has(second));
+  const shown = withNotes(first.translated, plan.inline.get(first));
+  ok("after the term and its bracket", shown.text.startsWith("激发效应（PE）〔新碳输入促进旧碳分解〕很强。"), shown.text);
+  ok("a rendering not in the text is left to the hover tip", plan.hover.get(first)?.[0].source === "necromass");
+  ok("the translation itself is untouched", first.translated === "激发效应（PE）很强。残体在土壤中持续存在。");
+
+  const nested = block("The soil carbon pool is large; soil carbon turns over.", "土壤碳库很大，土壤碳会周转。");
+  const inside = planNotes([nested], [
+    { source: "soil carbon", target: "土壤碳", note: "甲" },
+    { source: "soil carbon pool", target: "土壤碳库", note: "乙" },
+  ]);
+  ok("a note does not split a longer term", withNotes(nested.translated, inside.inline.get(nested)).text === "土壤碳库〔乙〕很大，土壤碳〔甲〕会周转。", withNotes(nested.translated, inside.inline.get(nested)).text);
+
+  const many = Array.from({ length: 6 }, (_, i) => ({ source: `term${"abcdef"[i]}`, target: `词${"甲乙丙丁戊己"[i]}`, note: "一个相当长的解释文字用来占满空间" }));
+  const crowded = block(many.map((n) => n.source).join(" "), many.map((n) => n.target).join("，"));
+  const dense = planNotes([crowded], many);
+  ok("a crowded paragraph gets only what fits", dense.inline.get(crowded)?.length === 1 && dense.hover.get(crowded)?.length === 5, `${dense.inline.get(crowded)?.length}/${dense.hover.get(crowded)?.length}`);
+
+  const marked = withNotes("甲乙丙丁", [{ at: 2, text: "〔注〕" }], [
+    { start: 0, end: 2, color: "#f00", kind: "highlight" },
+    { start: 2, end: 4, color: "#0f0", kind: "underline" },
+    { start: 1, end: 3, color: "#00f", kind: "highlight" },
+  ]);
+  const cover = (i: number) => marked.text.slice(marked.marks[i].start, marked.marks[i].end);
+  ok("marks move with the text", cover(0) === "甲乙" && cover(1) === "丙丁" && cover(2) === "乙〔注〕丙", JSON.stringify([cover(0), cover(1), cover(2)]));
+  ok("the note is a run of its own", runsOf(marked.text, 0, marked.marks).some((run) => run.text === "〔注〕" && run.marks.some((m) => m.kind === "note")));
+  ok("the request pairs text and translation", noteMessages([heading, first], "简体中文")[1].content.includes(`${first.original}\n=> ${first.translated}`));
+}
+ok("a cut-off list keeps its whole entries", parseExtracted('```json\n[{"source":"a b","target":"甲","note":"x"},{"source":"c","tar').length === 1);
+
 /* ---- hand edits survive a failed paragraph, and the change in how Japanese lines are read ---- */
 {
   const fresh = new Map([[0, [block("炭素循環の動態を", "机器")]]]);
@@ -275,6 +318,9 @@ const block = (original: string, translated: string, extra: Partial<Block> = {})
     ok("missing: translated with the engine selected now, which is recorded", done === 2 && missingCount(reader) === 0 && overlay.pages.get(0).filter((b: Block) => b.engine === "llm").length === 2);
     ok("missing: put in their place on the page", overlay.pages.get(0).map((b: Block) => b.original).join("|") === "Top.|Bottom.|Cut in", overlay.pages.get(0).map((b: Block) => b.original).join("|"));
     ok("missing: the cut paragraph went out whole", calls.some((c) => asked(c.body).some((b) => b.text === "Cut in half.")));
+    ok("notes: off until switched on", notesState(reader) === "off");
+    prefs["refract.termNotes"] = true;
+    ok("notes: none until made", notesState(reader) === "none");
   } catch (e) {
     ok("translation scenarios run", false, String((e as any)?.stack || e));
   } finally {

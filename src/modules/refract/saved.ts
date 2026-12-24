@@ -7,6 +7,7 @@
  */
 
 import type { Paragraph } from "./layout";
+import type { TermNote } from "./notes";
 
 export interface Block {
   box: [number, number, number, number];
@@ -45,6 +46,8 @@ export interface SavedTranslation {
   pages: Array<[number, Block[]]>;
   /** Paragraphs that could not be translated, without a translation. */
   missing?: Array<[number, Block[]]>;
+  /** Explanations of the paper's terms, whether or not they are shown. */
+  notes?: TermNote[];
 }
 
 async function pathFor(item: Zotero.Item): Promise<string> {
