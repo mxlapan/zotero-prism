@@ -211,14 +211,22 @@ function injectCSS(doc: Document) {
   (doc.head || doc.documentElement).append(style);
 }
 
-/** Extract every paragraph of the document, page by page. */
+/**
+ * Extract every paragraph of the document, page by page. Those the user marked
+ * as formulas come separately: they are not translated.
+ */
 async function collect(
   reader: any,
   viewer: any,
   onProgress: (done: number, total: number) => void,
   shouldStop: () => boolean,
-): Promise<{ pages: Map<number, Paragraph[]>; widths: Map<number, number> }> {
+): Promise<{
+  pages: Map<number, Paragraph[]>;
+  formulas: Map<number, Paragraph[]>;
+  widths: Map<number, number>;
+}> {
   const result = new Map<number, Paragraph[]>();
+  const formulas = new Map<number, Paragraph[]>();
   const widths = new Map<number, number>();
   const total = viewer.pdfDocument.numPages;
   const skipReferences = getPref<boolean>("refract.skipReferences", true);
@@ -237,18 +245,18 @@ async function collect(
     extracted++;
     const runs = runsFromTextContent({ items: page.items });
     widths.set(index, page.width);
-    result.set(
-      index,
-      toParagraphs(toLines(runs, page.width), page.width, {
-        skipReferences,
-        skipCaptions,
-        keepFormulas,
-        bodyOnly,
-        pageHeight: page.height,
-        firstPage: index === 0,
-        state,
-      }).filter((paragraph) => !markedFormula(marks, index, paragraph.box)),
-    );
+    const paragraphs = toParagraphs(toLines(runs, page.width), page.width, {
+      skipReferences,
+      skipCaptions,
+      keepFormulas,
+      bodyOnly,
+      pageHeight: page.height,
+      firstPage: index === 0,
+      state,
+    });
+    const isFormula = (paragraph: Paragraph) => markedFormula(marks, index, paragraph.box);
+    result.set(index, paragraphs.filter((paragraph) => !isFormula(paragraph)));
+    if (paragraphs.some(isFormula)) formulas.set(index, paragraphs.filter(isFormula));
   }
   if (!extracted && total) {
     throw new Error(
@@ -258,7 +266,36 @@ async function collect(
       ),
     );
   }
-  return { pages: result, widths };
+  return { pages: result, formulas, widths };
+}
+
+/** A paragraph's place on the page, and the translation to put there. */
+function blockFor(paragraph: Paragraph, translated: string): Block {
+  return {
+    // PDF geometry is measured from the baseline, so a box that starts there
+    // misses every descender: the tails of g, y and p stayed on the page under
+    // the translation and read as dirt. A quarter of the font size below the
+    // baseline covers them.
+    box: [
+      paragraph.box[0],
+      paragraph.box[1] - paragraph.fontSize * DESCENDER,
+      paragraph.box[2],
+      paragraph.box[3],
+    ],
+    lines: paragraph.lines.map(
+      (line) =>
+        [
+          line.x,
+          (line.bottom ?? line.y) - line.height * DESCENDER,
+          line.x + line.width,
+          line.top ?? line.y + line.height,
+        ] as [number, number, number, number],
+    ),
+    original: paragraph.text,
+    translated,
+    fontSize: paragraph.fontSize,
+    kind: paragraph.kind,
+  };
 }
 
 /**
@@ -325,7 +362,7 @@ export async function translateReader(
     .show(-1);
 
   try {
-    const { pages: paragraphs, widths: pageWidths } = await collect(
+    const { pages: paragraphs, formulas, widths: pageWidths } = await collect(
       reader,
       viewer,
       (done, total) =>
@@ -402,34 +439,19 @@ export async function translateReader(
       if (into === overlay.pages && (!text || text === entry.paragraph.text)) return;
       const blocks = into.get(entry.page) || [];
       blocks.push({
-        // PDF geometry is measured from the baseline, so a box that starts
-        // there misses every descender: the tails of g, y and p stayed on the
-        // page under the translation and read as dirt. A quarter of the font
-        // size below the baseline covers them.
-        box: [
-          entry.paragraph.box[0],
-          entry.paragraph.box[1] - entry.paragraph.fontSize * DESCENDER,
-          entry.paragraph.box[2],
-          entry.paragraph.box[3],
-        ],
-        lines: entry.paragraph.lines.map(
-          (line) =>
-            [
-              line.x,
-              (line.bottom ?? line.y) - line.height * DESCENDER,
-              line.x + line.width,
-              line.top ?? line.y + line.height,
-            ] as [number, number, number, number],
-        ),
-        original: entry.paragraph.text,
-        translated: text,
-        fontSize: entry.paragraph.fontSize,
-        kind: entry.paragraph.kind,
+        ...blockFor(entry.paragraph, text),
         ...(origin[index].terms ? { terms: origin[index].terms } : {}),
         ...(origin[index].unit ? { unit: origin[index].unit, part: origin[index].part } : {}),
       });
       into.set(entry.page, blocks);
     });
+
+    // A mark can be undone later, and the paragraph is then one without a
+    // translation like any other. Until then unitsOf leaves it out.
+    for (const [page, list] of formulas) {
+      const blocks = list.map((paragraph) => blockFor(paragraph, ""));
+      overlay.missing.set(page, [...(overlay.missing.get(page) || []), ...blocks]);
+    }
 
     // Notes quote the wording of the translation they were made for.
     if (previous?.notes && previous.engine === overlay.engine && previous.to === overlay.to) {
@@ -1310,6 +1332,7 @@ function changeFormulaMarks(reader: any, overlay: Overlay, mark?: FormulaMark) {
     showFailure(error, bi("Save formula marks", "保存公式标记"));
     return;
   }
+  const before = missingCount(reader);
   for (const current of (Zotero.Reader as any)._readers || []) {
     const other = overlayFor(current);
     if (other?.itemID !== overlay.itemID || other.fingerprint !== overlay.fingerprint) continue;
@@ -1317,10 +1340,18 @@ function changeFormulaMarks(reader: any, overlay: Overlay, mark?: FormulaMark) {
     other.notePlan = undefined; // a note may have to move to or from this block
     restyleReader(current);
   }
+  const untranslated = !mark && missingCount(reader) > before;
   const text = mark
     ? bi("Formula marked. Original PDF retained.", `已保留 ${mark.boxes.length} 个公式块的原文。`)
-    : bi("Last formula mark undone.", "已撤销上次公式标记。");
-  new ztoolkit.ProgressWindow(config.addonName).createLine({ text, type: "success" }).show(2500);
+    : untranslated
+      ? bi(
+          'Last formula mark undone. The text has no translation yet: choose "Translate missing paragraphs" in the Prism menu.',
+          "已撤销上次公式标记。该处尚无译文，可在棱镜菜单中选择「补译未完成的段落」。",
+        )
+      : bi("Last formula mark undone.", "已撤销上次公式标记。");
+  new ztoolkit.ProgressWindow(config.addonName)
+    .createLine({ text, type: "success" })
+    .show(untranslated ? 6000 : 2500);
 }
 
 export function formulaActions(reader: any, ref?: BlockRef | null) {
@@ -1584,7 +1615,7 @@ export async function updateForGlossary(reader: any): Promise<number> {
 /** How many paragraphs of the open translation are still untranslated. */
 export function missingCount(reader: any): number {
   const overlay = overlayFor(reader);
-  return overlay ? unitsOf(overlay.missing).length : 0;
+  return overlay ? unitsOf(overlay.missing, overlay.formulaMarks).length : 0;
 }
 
 /**
@@ -1594,7 +1625,7 @@ export function missingCount(reader: any): number {
  */
 export async function translateMissing(reader: any): Promise<number> {
   const overlay = overlayFor(reader);
-  const units = overlay ? unitsOf(overlay.missing) : [];
+  const units = overlay ? unitsOf(overlay.missing, overlay.formulaMarks) : [];
   if (!overlay || !units.length) return 0;
   const engine = getPref<string>("refract.engine", "google");
   const label = engineByID(engine).label;

@@ -44,7 +44,7 @@ export interface SavedTranslation {
   to: string;
   savedAt: number;
   pages: Array<[number, Block[]]>;
-  /** Paragraphs that could not be translated, without a translation. */
+  /** Paragraphs that could not be translated or are marked as formulas, without a translation. */
   missing?: Array<[number, Block[]]>;
   /** Explanations of the paper's terms, whether or not they are shown. */
   notes?: TermNote[];

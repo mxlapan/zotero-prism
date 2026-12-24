@@ -1,6 +1,14 @@
 /** Reader events can arrive through a wrapper before PDF.js has built its pages. */
 import assert from "node:assert/strict";
-import { formulaActions, hasOverlay, restoreReader, toggleNotes } from "../src/modules/refract/fulltext";
+import {
+  formulaActions,
+  hasOverlay,
+  missingCount,
+  restoreReader,
+  toggleNotes,
+  translateMissing,
+  translateReader,
+} from "../src/modules/refract/fulltext";
 import { linkScroll } from "../src/modules/refract/scroll";
 import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks } from "../src/modules/refract/formulaMarks";
 
@@ -23,12 +31,14 @@ const reader = {
 const eventReader = { _instanceID: "tab", itemID: item.id };
 let tick = () => { throw new Error("unexpected wait"); };
 let reads = 0;
+const written = new Map<string, any>();
 
 Object.assign(globalThis, {
   PathUtils: { join: (...parts: string[]) => parts.join("/") },
   IOUtils: {
     makeDirectory: async () => {},
     exists: async () => true,
+    writeJSON: async (path: string, data: unknown) => { written.set(path, JSON.parse(JSON.stringify(data))); },
     readUTF8: async () => {
       reads++;
       return JSON.stringify(saved);
@@ -42,7 +52,7 @@ Object.assign(Zotero, {
   Reader: { _readers: [reader] },
   getMainWindow: () => ({ setTimeout: (done: () => void) => { tick(); done(); } }),
 });
-Object.assign(addon.data, { alive: true, refract: { overlays } });
+Object.assign(addon.data, { alive: true, refract: { overlays, cache: new Map() } });
 
 function pane(height: number) {
   const container = Object.assign(new EventTarget(), {
@@ -169,6 +179,8 @@ function checkScroll() {
   assert.equal(await openedWith(true, "horizontal"), "horizontal");
   console.log("PASS  the comparison is opened by preference, and an open split is never closed or replaced");
 
+  tick = () => {}; // the last one closed the reader
+
   /* A model that translates each numbered block and explains one term. */
   const requests: string[] = [];
   Object.assign(Zotero, {
@@ -212,4 +224,52 @@ function checkScroll() {
   assert.ok(requests.at(-1)!.includes("The priming effect matters."));
   assert.ok(!requests.at(-1)!.includes("P = "));
   console.log("PASS  term notes leave out the blocks marked as formulas");
+
+  /* Translating again with a mark in place, then undoing the mark. */
+  const text = (str: string, y: number) =>
+    ({ str, transform: [10, 0, 0, 10, 72, y], width: str.length * 5, height: 10, fontName: "f" });
+  Object.assign(viewer.pdfDocument, {
+    numPages: 1,
+    getPage: async () => ({
+      view: [0, 0, 612, 792],
+      getTextContent: async () => ({
+        items: [
+          text("Microbes decompose the organic matter in the soil and", 620),
+          text("release part of its carbon to the atmosphere.", 608),
+          text("Where rate equals the constant times substrate over", 520),
+          text("the sum of substrate and the affinity constant.", 508),
+          text("The parameters were fitted to the observations of all", 420),
+          text("sites with a common set of starting values.", 408),
+        ],
+      }),
+    }),
+  });
+  for (const name of ["refract.termNotes", "refract.bodyOnly"]) prefs.set(`extensions.zotero.prism.${name}`, false);
+  const originals = () => overlays.get("tab").pages.get(0).map((block: any) => block.original.split(" ")[0]).join();
+  const undo = () => formulaActions(reader).at(-1)!.run();
+  undo();
+  await translateReader(reader);
+  assert.equal(originals(), "Microbes,Where,The");
+  formulaActions(reader, { page: 0, index: 1 })[0].run();
+  requests.length = 0;
+  addon.data.refract.cache.clear();
+  await translateReader(reader);
+  assert.equal(originals(), "Microbes,The");
+  assert.ok(!requests.join().includes("Where rate"));
+  assert.equal(missingCount(reader), 0);
+  assert.equal(await translateMissing(reader), 0);
+  const file = [...written].find(([path]) => path.endsWith("translations/1-TESTPDF1.json"))![1];
+  assert.equal(file.missing[0][1].length, 1);
+
+  // Also after the paper has been closed and opened again.
+  Object.assign(saved, file);
+  overlays.clear();
+  await restoreReader(reader);
+  assert.equal(missingCount(reader), 0);
+  undo();
+  assert.equal(missingCount(reader), 1);
+  assert.equal(await translateMissing(reader), 1);
+  assert.equal(originals(), "Microbes,Where,The");
+  assert.equal(missingCount(reader), 0);
+  console.log("PASS  a mark undone after translating again leaves a paragraph that can be translated");
 })();
