@@ -19,6 +19,7 @@ import {
   editBlock,
   editedCount,
   glossaryStale,
+  missingCount,
   hasOverlay,
   isComparing,
   isShowingOriginal,
@@ -27,6 +28,7 @@ import {
   toggleOriginal,
   translateReader,
   translateToNote,
+  translateMissing,
   updateForGlossary,
 } from "./refract/fulltext";
 import { extractTerms, openTermCard, TERM_MAX } from "./refract/glossaryUI";
@@ -524,6 +526,15 @@ function toolbarRows(reader: any): MenuRow[] {
       },
     },
   );
+  const missing = translated ? missingCount(reader) : 0;
+  if (refractOn() && missing) {
+    // With the engine selected now, which the hint on the row above names.
+    rows.push({
+      label: bi("Translate missing paragraphs", "补译未完成的段落"),
+      hint: String(missing),
+      run: () => void translateMissing(reader).catch((e: any) => Zotero.debug(`[Prism] ${e}`)),
+    });
+  }
   if (refractOn() && translated) {
     rows.push(
       { label: bi("Font larger", "字号增大"), hint: "A+", run: () => adjust(reader, "font", 1) },

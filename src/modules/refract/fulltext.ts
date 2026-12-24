@@ -11,7 +11,7 @@
 import { config } from "../../../package.json";
 import { getPref, setPref } from "../../utils/prefs";
 import { bi } from "../../utils/locale";
-import { translateBatch } from "./engines";
+import { engineByID, translateBatch } from "./engines";
 import { activeTerms, termSignature, termsIn } from "./glossary";
 import {
   continuesInto,
@@ -60,6 +60,8 @@ interface Overlay {
   marks?: Map<Block, Mark[]>;
   /** which annotations `marks` was worked out from */
   markSig?: string;
+  /** paragraphs no translation could be got for; they stay in the original */
+  missing: Map<number, Block[]>;
 }
 
 const OVERLAY_CSS = `
@@ -267,6 +269,7 @@ export async function translateReader(
     engine: options.engine || getPref<string>("refract.engine", "google"),
     to: options.to || getPref<string>("refract.targetLang", "zh-CN"),
     fingerprint: fingerprintOf(viewer),
+    missing: new Map(),
   };
   addon.data.refract.overlays.set(reader._instanceID, overlay);
   const attachment = attachmentOf(reader);
@@ -334,14 +337,16 @@ export async function translateReader(
     });
 
     let incomplete = 0;
+    let reason = "";
     const byUnit = await translateBatch(
       units.map((unit) => unit.text),
       {
-        engine: options.engine,
-        to: options.to,
+        engine: overlay.engine,
+        to: overlay.to,
         shouldStop: () => overlay.cancelled,
-        onIncomplete: (missing) => {
+        onIncomplete: (missing, why) => {
           incomplete = missing;
+          reason = why;
         },
         onEngineSwitch: (from, next) =>
           progress.changeLine({ text: `${bi("Engine", "切换引擎：")} ${from} → ${next}` }),
@@ -356,6 +361,7 @@ export async function translateReader(
 
     // Back onto the fragments the page actually has room for.
     const translated: string[] = new Array(flat.length).fill("");
+    const failed = new Set<number>();
     /** per fragment: its unit, its place in it, and the glossary entries it was translated with */
     const origin: Array<{ unit?: string; part?: number; terms: string }> = [];
     const glossary = activeTerms();
@@ -367,6 +373,7 @@ export async function translateReader(
       const terms = glossary.length ? termSignature(termsIn(unit.text, glossary)) : "";
       unit.parts.forEach((part, k) => {
         translated[part] = pieces[k] || "";
+        if (!byUnit[index]) failed.add(part);
         origin[part] =
           unit.parts.length > 1 ? { unit: `u${index}`, part: k, terms } : { terms };
       });
@@ -374,8 +381,10 @@ export async function translateReader(
 
     flat.forEach((entry, index) => {
       const text = translated[index];
-      if (!text || text === entry.paragraph.text) return;
-      const blocks = overlay.pages.get(entry.page) || [];
+      // A failed one is kept with its place on the page, to be done later.
+      const into = failed.has(index) ? overlay.missing : overlay.pages;
+      if (into === overlay.pages && (!text || text === entry.paragraph.text)) return;
+      const blocks = into.get(entry.page) || [];
       blocks.push({
         // PDF geometry is measured from the baseline, so a box that starts
         // there misses every descender: the tails of g, y and p stayed on the
@@ -403,18 +412,18 @@ export async function translateReader(
         ...(origin[index].terms ? { terms: origin[index].terms } : {}),
         ...(origin[index].unit ? { unit: origin[index].unit, part: origin[index].part } : {}),
       });
-      overlay.pages.set(entry.page, blocks);
+      into.set(entry.page, blocks);
     });
 
+    carryEdits(overlay.pages, previous, overlay.missing);
     for (const blocks of overlay.pages.values()) separate(blocks);
-    carryEdits(overlay.pages, previous);
     attach(reader, overlay);
     void persist(reader, overlay);
     progress.changeLine({
       text: incomplete
         ? bi(
-            `Translation applied. ${incomplete} paragraphs failed and are shown in the original.`,
-            `翻译完成，其中 ${incomplete} 段翻译失败，保留原文。`,
+            `Translation applied. ${incomplete} paragraphs failed and are shown in the original; "Translate missing paragraphs" in the Prism menu tries them again.${reason ? ` ${reason}` : ""}`,
+            `翻译完成，其中 ${incomplete} 段翻译失败，保留原文，可在棱镜菜单中选择「补译未完成的段落」。${reason}`,
           )
         : bi("Translation applied", "翻译完成"),
       progress: 100,
@@ -1300,9 +1309,9 @@ interface Unit {
 }
 
 /** The translation's paragraphs as they were sent: fragments of one unit together. */
-function unitsOf(overlay: Overlay): Unit[] {
+function unitsOf(pages: Map<number, Block[]>): Unit[] {
   const byKey = new Map<string, Array<{ page: number; block: Block }>>();
-  for (const [page, blocks] of [...overlay.pages.entries()].sort((a, b) => a[0] - b[0])) {
+  for (const [page, blocks] of [...pages.entries()].sort((a, b) => a[0] - b[0])) {
     blocks.forEach((block, index) => {
       const key = block.unit ?? `${page}:${index}`;
       const list = byKey.get(key) || [];
@@ -1323,7 +1332,7 @@ function unitsOf(overlay: Overlay): Unit[] {
 /** Paragraphs whose glossary entries are no longer the ones they were translated with. */
 function staleUnits(overlay: Overlay): Unit[] {
   const glossary = activeTerms();
-  return unitsOf(overlay).filter((unit) => {
+  return unitsOf(overlay.pages).filter((unit) => {
     const now = glossary.length ? termSignature(termsIn(unit.text, glossary)) : "";
     return now !== (unit.blocks[0].terms ?? "");
   });
@@ -1340,7 +1349,7 @@ export function paragraphsWith(reader: any, source: string): number {
   const overlay = overlayFor(reader);
   if (!overlay || !source.trim()) return 0;
   const probe = [{ id: "probe", source, target: "-", created: 0, updated: 0 }];
-  return unitsOf(overlay).filter((unit) => termsIn(unit.text, probe).length).length;
+  return unitsOf(overlay.pages).filter((unit) => termsIn(unit.text, probe).length).length;
 }
 
 /**
@@ -1368,22 +1377,43 @@ export async function updateForGlossary(reader: any): Promise<number> {
   }
   try {
     let incomplete = 0;
-    const out = await translateBatch(
-      stale.map((unit) => unit.text),
-      {
-        to: overlay.to,
-        shouldStop: () => overlay.cancelled,
-        onIncomplete: (missing) => {
-          incomplete = missing;
-        },
-        onProgress: (done, total) =>
-          progress.changeLine({
-            text: `${bi("Updating", "正在更新")} ${done}/${total}`,
-            progress: (done / total) * 100,
-          }),
-      },
-    );
+    // With the engine each paragraph was translated by, not the one selected
+    // now: the rest of the page stays as that engine wrote it.
+    const byEngine = new Map<string, number[]>();
+    stale.forEach((unit, index) => {
+      const engine = unit.blocks[0].engine ?? overlay.engine;
+      byEngine.set(engine, [...(byEngine.get(engine) || []), index]);
+    });
+    const out: string[] = new Array(stale.length).fill("");
+    let finished = 0;
+    let failure: unknown;
+    for (const [engine, indexes] of byEngine) {
+      try {
+        const done = await translateBatch(
+          indexes.map((index) => stale[index].text),
+          {
+            engine,
+            to: overlay.to,
+            shouldStop: () => overlay.cancelled,
+            onIncomplete: (missing) => {
+              incomplete += missing;
+            },
+            onProgress: (count) =>
+              progress.changeLine({
+                text: `${bi("Updating", "正在更新")} ${finished + count}/${stale.length}`,
+                progress: ((finished + count) / stale.length) * 100,
+              }),
+          },
+        );
+        indexes.forEach((index, k) => (out[index] = done[k]));
+      } catch (e) {
+        failure = e;
+        incomplete += indexes.length;
+      }
+      finished += indexes.length;
+    }
     if (overlay.cancelled) return 0;
+    if (failure && !out.some(Boolean)) throw failure;
     const glossary = activeTerms();
     let updated = 0;
     let kept = 0;
@@ -1430,6 +1460,108 @@ export async function updateForGlossary(reader: any): Promise<number> {
   } catch (e: any) {
     progress.changeLine({ text: `${bi("Failed: ", "失败：")}${e?.message || e}`, type: "fail" });
     progress.startCloseTimer(6000);
+    throw e;
+  }
+}
+
+/* --------------------------------------------------- missing paragraphs */
+
+/** How many paragraphs of the open translation are still untranslated. */
+export function missingCount(reader: any): number {
+  const overlay = overlayFor(reader);
+  return overlay ? unitsOf(overlay.missing).length : 0;
+}
+
+/**
+ * Translate the paragraphs that failed, with the engine selected now. Changing
+ * engines for the rest of a paper is the user's decision: they pick another
+ * one and run this, or keep the engine and try again.
+ */
+export async function translateMissing(reader: any): Promise<number> {
+  const overlay = overlayFor(reader);
+  const units = overlay ? unitsOf(overlay.missing) : [];
+  if (!overlay || !units.length) return 0;
+  const engine = getPref<string>("refract.engine", "google");
+  const label = engineByID(engine).label;
+  const progress = new ztoolkit.ProgressWindow(config.addonName, { closeOnClick: false })
+    .createLine({ text: `${bi("Translating with", "正在翻译：")} ${label}`, progress: 0, type: "default" })
+    .show(-1);
+  try {
+    let incomplete = 0;
+    let reason = "";
+    const out = await translateBatch(
+      units.map((unit) => unit.text),
+      {
+        engine,
+        to: overlay.to,
+        shouldStop: () => overlay.cancelled,
+        onIncomplete: (missing, why) => {
+          incomplete = missing;
+          reason = why;
+        },
+        onProgress: (done, total) =>
+          progress.changeLine({
+            text: `${bi("Translating with", "正在翻译：")} ${label} ${done}/${total}`,
+            progress: (done / total) * 100,
+          }),
+      },
+    );
+    if (overlay.cancelled) {
+      progress.startCloseTimer(1000);
+      return 0;
+    }
+    const glossary = activeTerms();
+    const finished = new Set<Block>();
+    let count = 0;
+    units.forEach((unit, index) => {
+      const text = out[index];
+      if (!text) return;
+      count++;
+      const terms = glossary.length ? termSignature(termsIn(unit.text, glossary)) : "";
+      const pieces = splitAcross(text, unit.blocks.map((block) => block.original.length));
+      unit.blocks.forEach((block, k) => {
+        finished.add(block);
+        block.translated = pieces[k] || "";
+        if (terms) block.terms = terms;
+        else delete block.terms;
+        if (engine !== overlay.engine) block.engine = engine;
+      });
+    });
+    const views = pageViews(reader);
+    for (const [page, blocks] of [...overlay.missing]) {
+      const left = blocks.filter((block) => !finished.has(block));
+      if (left.length) overlay.missing.set(page, left);
+      else overlay.missing.delete(page);
+      // As in translateReader, a paragraph that came back as it was (or got
+      // nothing of its unit's text) has no block.
+      const done = blocks.filter(
+        (block) => finished.has(block) && block.translated && block.translated !== block.original,
+      );
+      if (!done.length) continue;
+      const viewport = views[page]?.viewport;
+      const width = Number(viewport?.width) / (Number(viewport?.scale) || 1) || 612;
+      const merged = readingOrder([...(overlay.pages.get(page) || []), ...done], width);
+      separate(merged);
+      overlay.pages.set(page, merged);
+    }
+    overlay.marks = undefined;
+    restyleReader(reader);
+    void persist(reader, overlay);
+    progress.changeLine({
+      text: incomplete
+        ? bi(
+            `Translated ${count} paragraph(s); ${incomplete} failed again.${reason ? ` ${reason}` : ""}`,
+            `已补译 ${count} 段，仍有 ${incomplete} 段失败。${reason}`,
+          )
+        : bi(`Translated ${count} paragraph(s).`, `已补译 ${count} 段。`),
+      progress: 100,
+      type: incomplete ? "fail" : "success",
+    });
+    progress.startCloseTimer(incomplete ? 8000 : 3000);
+    return count;
+  } catch (e: any) {
+    progress.changeLine({ text: `${bi("Failed: ", "失败：")}${e?.message || e}`, type: "fail" });
+    progress.startCloseTimer(8000);
     throw e;
   }
 }
@@ -1544,6 +1676,7 @@ async function persist(reader: any, overlay: Overlay) {
     to: overlay.to,
     savedAt: Date.now(),
     pages: [...overlay.pages.entries()],
+    ...(overlay.missing.size ? { missing: [...overlay.missing.entries()] } : {}),
   });
 }
 
@@ -1581,6 +1714,7 @@ export async function restoreReader(reader: any) {
       engine: saved.engine,
       to: saved.to,
       fingerprint: saved.fingerprint || fingerprint,
+      missing: new Map(saved.missing || []),
     };
     addon.data.refract.overlays.set(id, overlay);
     attach(reader, overlay);

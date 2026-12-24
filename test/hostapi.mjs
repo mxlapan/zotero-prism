@@ -268,7 +268,8 @@ ok(
    top 2pt of its glyphs, under a stray subscript's box. */
 ok(
   "overlapping blocks are separated before anything is painted",
-  /separate\(blocks\)[\s\S]{0,120}attach\(reader, overlay\)/.test(refract),
+  /separate\(blocks\)[\s\S]{0,120}attach\(reader, overlay\)/.test(refract) &&
+    /separate\(merged\)/.test(refract),
 );
 /* The reference list starts on one page and runs to the last one. The flag
    that tracks it used to live inside a single `toParagraphs` call, so it was

@@ -1109,7 +1109,7 @@ export function flowIntoLines(
 /* ------------------------------------------------- continuation & splitting */
 
 /** Reading order: column by column, top to bottom within each column. */
-export function readingOrder(paragraphs: Paragraph[], pageWidth: number): Paragraph[] {
+export function readingOrder<T extends Pick<Paragraph, "box">>(paragraphs: T[], pageWidth: number): T[] {
   const half = pageWidth / 2;
   return [...paragraphs].sort((a, b) => {
     const ca = (a.box[0] + a.box[2]) / 2 >= half ? 1 : 0;

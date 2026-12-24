@@ -9,7 +9,7 @@
 import { getJSONPref, getPref } from "../../utils/prefs";
 import { bi } from "../../utils/locale";
 import { request, errorText, HTTPError } from "../../utils/http";
-import { chat } from "../lens/provider";
+import { chat, currentProfile, maxTokensError } from "../lens/provider";
 import { hash, splitSentences } from "../../utils/text";
 import { aliyunSignature, amzDate, sha256Hex, signV4 } from "./signing";
 import { JSONStore } from "../../utils/store";
@@ -29,6 +29,9 @@ export interface EngineContext {
   keys: Record<string, string>;
   /** glossary entries that occur in the texts of this call */
   terms?: Term[];
+  shouldStop?: () => boolean;
+  /** Why some of the texts came back empty, when the call itself went through. */
+  onProblem?: (error: unknown) => void;
 }
 
 /** English and Chinese, picked by `bi` at the point of display. */
@@ -70,6 +73,11 @@ export interface Engine {
    * text instead, when that is switched on.
    */
   terms?: "prompt" | "native";
+  /**
+   * What else decides the output besides the engine — the model behind it. Part
+   * of the cache key, so changing it does not bring back the old translations.
+   */
+  variant?: () => string;
   translate: (texts: string[], ctx: EngineContext) => Promise<string[]>;
 }
 
@@ -93,18 +101,33 @@ const cacheStore = new JSONStore<Record<string, string>>("translation-cache", {}
 
 export async function loadCache() {
   const data = await cacheStore.load();
+  let dropped = 0;
   for (const [key, value] of Object.entries(data)) {
+    // Written before the key named the model: which one made it is unknown, so
+    // it can never be looked up again.
+    if (key.startsWith("llm:")) {
+      delete data[key];
+      dropped++;
+      continue;
+    }
     addon.data.refract.cache.set(key, value);
   }
+  if (dropped) cacheStore.schedule(15000);
 }
 
 /**
  * `terms` identifies the glossary entries the translation was made with, so
  * a changed rendering is not answered from the cache. Text without terms
- * keeps the key it had before the glossary existed.
+ * keeps the key it had before the glossary existed. `engine` is the engine's
+ * cache name (see `cacheName`), which names the model where there is one.
  */
 export function cacheKey(engine: string, to: string, text: string, terms = "") {
   return `${engine}:${to}:${hash(text)}${terms ? `:${terms}` : ""}`;
+}
+
+function cacheName(engine: Engine): string {
+  const variant = engine.variant?.();
+  return variant ? `${engine.id}@${variant}` : engine.id;
 }
 
 function readCache(engine: string, to: string, text: string, terms = ""): string | undefined {
@@ -254,6 +277,111 @@ export function piecesWithin(text: string, limit: number): string[] {
 /** Rejoin translated pieces: no space between them in Chinese or Japanese. */
 function rejoin(pieces: string[], to: string): string {
   return pieces.join(/^(zh|ja)/i.test(to) ? "" : " ");
+}
+
+/* ----------------------------------------------------------------- AI model */
+
+/** One request: the numbered blocks that came back whole, "" for the others. */
+async function askBlocks(
+  texts: string[],
+  ctx: EngineContext,
+): Promise<{ out: string[]; truncated: boolean; answer: string }> {
+  const numbered = texts.map((text, index) => `<<${index + 1}>>\n${text}`).join("\n\n");
+  let truncated = false;
+  let answer = "";
+  try {
+    answer = await chat(
+      [
+        {
+          role: "system",
+          content:
+            "You are a scientific translator. Translate faithfully, keep terminology, symbols, numbers and citation markers untouched, and never add commentary." +
+            glossaryInstruction(ctx.terms),
+        },
+        {
+          role: "user",
+          content: `Translate each numbered block into ${ctx.to}. Return the blocks in the same order and with the same <<n>> markers, nothing else.\n\n${numbered}`,
+        },
+      ],
+      {
+        temperature: 0.1,
+        transport: "api",
+        reasoning: "low",
+        onTruncated: () => {
+          truncated = true;
+        },
+      },
+    );
+  } catch (e) {
+    // The whole budget went on thinking: fewer blocks may still fit.
+    if ((e as any)?.code !== "PRISM_MAX_TOKENS") throw e;
+    truncated = true;
+  }
+  const out: string[] = new Array(texts.length).fill("");
+  const pattern = /<<(\d+)>>\s*([\s\S]*?)(?=\n?<<\d+>>|$)/g;
+  let match: RegExpExecArray | null;
+  let last = -1;
+  while ((match = pattern.exec(answer))) {
+    const index = Number(match[1]) - 1;
+    if (index < 0 || index >= out.length) continue;
+    out[index] = match[2].trim();
+    last = index;
+  }
+  // The block being written when the limit was reached stops mid-sentence.
+  if (truncated && last >= 0) out[last] = "";
+  return { out, truncated, answer };
+}
+
+/**
+ * Translate with the chat model, asking it again for the blocks it left out.
+ *
+ * A long answer can stop at the token limit, and a model now and then skips a
+ * block. Those used to go to a free engine, a paragraph of Google in the middle
+ * of the model's text. A cut-off answer is asked for again in halves, a skipped
+ * block once more; what is still missing after that stays empty and is counted
+ * as failed.
+ */
+async function translateBlocks(
+  texts: string[],
+  ctx: EngineContext,
+  retried = false,
+): Promise<string[]> {
+  const { out, truncated, answer } = await askBlocks(texts, ctx);
+  const missing = texts.map((_, index) => index).filter((index) => !out[index]);
+  if (!missing.length || ctx.shouldStop?.()) return out;
+
+  let problem: unknown = truncated
+    ? maxTokensError()
+    : new Error(
+        out.some(Boolean)
+          ? bi("The AI model left out some paragraphs.", "AI 模型漏译了部分段落。")
+          : bi(
+              `The AI model did not return the translation in numbered blocks. Response begins: ${answer.slice(0, 120)}`,
+              `AI 模型未按编号分段返回译文。返回内容开头：${answer.slice(0, 120)}`,
+            ),
+      );
+  if (truncated ? texts.length > 1 : !retried) {
+    problem = undefined;
+    const size = truncated ? Math.ceil(texts.length / 2) : texts.length;
+    for (let i = 0; i < missing.length && !ctx.shouldStop?.(); i += size) {
+      const part = missing.slice(i, i + size);
+      try {
+        const again = await translateBlocks(
+          part.map((index) => texts[index]),
+          ctx,
+          retried || !truncated,
+        );
+        part.forEach((index, k) => (out[index] = again[k]));
+      } catch (e) {
+        problem = e;
+      }
+    }
+  }
+  if (problem) {
+    if (!out.some(Boolean)) throw problem;
+    ctx.onProblem?.(problem);
+  }
+  return out;
 }
 
 /* ----------------------------------------------------------------- glossary */
@@ -1326,48 +1454,8 @@ export const ENGINES: Engine[] = [
     },
     batch: 12,
     terms: "prompt",
-    async translate(texts, ctx) {
-      const numbered = texts
-        .map((text, index) => `<<${index + 1}>>\n${text}`)
-        .join("\n\n");
-      const answer = await chat(
-        [
-          {
-            role: "system",
-            content:
-              "You are a scientific translator. Translate faithfully, keep terminology, symbols, numbers and citation markers untouched, and never add commentary." +
-              glossaryInstruction(ctx.terms),
-          },
-          {
-            role: "user",
-            content: `Translate each numbered block into ${ctx.to}. Return the blocks in the same order and with the same <<n>> markers, nothing else.\n\n${numbered}`,
-          },
-        ],
-        { temperature: 0.1, transport: "api", reasoning: "low" },
-      );
-      const out: string[] = new Array(texts.length).fill("");
-      const pattern = /<<(\d+)>>\s*([\s\S]*?)(?=\n?<<\d+>>|$)/g;
-      let match: RegExpExecArray | null;
-      let found = 0;
-      while ((match = pattern.exec(answer))) {
-        const index = Number(match[1]) - 1;
-        if (index >= 0 && index < out.length) {
-          out[index] = match[2].trim();
-          found++;
-        }
-      }
-      if (!found) {
-        throw new Error(
-          bi(
-            `The AI model did not return the translation in numbered blocks. Response begins: ${answer.slice(0, 120)}`,
-            `AI 模型未按编号分段返回译文。返回内容开头：${answer.slice(0, 120)}`,
-          ),
-        );
-      }
-      // A block the model skipped stays empty, so it is counted as failed and
-      // handed to the next engine instead of passing the original off as done.
-      return out;
-    },
+    variant: () => currentProfile().model,
+    translate: (texts, ctx) => translateBlocks(texts, ctx),
   },
 ];
 
@@ -1386,10 +1474,6 @@ export function engineKeys(id: string): Record<string, string> {
     {},
   );
   return all[id] || {};
-}
-
-export function engineReady(id: string): boolean {
-  return !missingKeys(id).length;
 }
 
 /**
@@ -1471,7 +1555,11 @@ export async function translateBatch(
     options.onProgress?.(done, total);
   };
 
-  const fallback = getPref<boolean>("refract.engineFallback", true);
+  // Only between free engines. Someone who set up a model or a keyed service
+  // chose it for its translation; when it fails, the paragraphs it could not
+  // do stay in the original and the reason is shown, rather than a second
+  // engine's text appearing among them unannounced.
+  const fallback = isFree(engine) && getPref<boolean>("refract.engineFallback", true);
   let failure: unknown;
   /** The last error any engine hit, fatal or not, for the message below. */
   const seen: { error?: unknown } = {};
@@ -1495,7 +1583,7 @@ export async function translateBatch(
   /* Every remaining entry failed on the chosen engine. One dead engine used to
      take the whole document with it — a 429 from a public endpoint halfway
      through left the rest of the pages blank — so the leftovers are offered to
-     the other engines that can run without asking the user for anything. */
+     the other free engines. */
   if ((pending.length || failure) && fallback) {
     for (const nextID of fallbackOrder(engineID)) {
       if (!pending.length) break;
@@ -1521,7 +1609,8 @@ export async function translateBatch(
     );
   }
   if (!stopped && pending.length) {
-    options.onIncomplete?.(pending.length, errorText(failure || seen.error));
+    const cause = failure || seen.error;
+    options.onIncomplete?.(pending.length, cause ? errorText(cause) : "");
   }
 
   await cacheStore.flush();
@@ -1576,6 +1665,8 @@ async function runEngine(
 ): Promise<Entry[]> {
   if (!entries.length) return entries;
   const engine = engineByID(engineID);
+  // Taken once: the model may be changed in the settings while this runs.
+  const cacheAs = cacheName(engine);
   // The glossary shapes this engine's output if the engine takes it, or if
   // the terms are replaced in the source for it; only then is it in the key.
   const replace = !engine.terms && glossaryReplaceOn();
@@ -1588,7 +1679,7 @@ async function runEngine(
   // was translated over the network again on every run.
   const outstanding: Entry[] = [];
   for (const entry of entries) {
-    const cached = readCache(engineID, lang.to, entry.text, sigOf(entry));
+    const cached = readCache(cacheAs, lang.to, entry.text, sigOf(entry));
     if (cached !== undefined) results[entry.index] = cached;
     else outstanding.push(entry);
   }
@@ -1596,7 +1687,14 @@ async function runEngine(
   entries = outstanding;
   if (!entries.length || options.cacheOnly) return entries;
 
-  const ctx: EngineContext = { ...lang, keys: engineKeys(engineID) };
+  const ctx: EngineContext = {
+    ...lang,
+    keys: engineKeys(engineID),
+    shouldStop: options.shouldStop,
+    onProblem: (error) => {
+      seen.error = error;
+    },
+  };
 
   const groups: Entry[][] = [];
   for (let i = 0; i < entries.length; i += engine.batch) {
@@ -1635,7 +1733,7 @@ async function runEngine(
           const untouched = sent[i] !== entry.text && value.trim() === sent[i].trim();
           if (value && !untouched) {
             results[entry.index] = value;
-            writeCache(engineID, lang.to, entry.text, value, sigOf(entry));
+            writeCache(cacheAs, lang.to, entry.text, value, sigOf(entry));
           } else {
             failed.push(entry);
           }
@@ -1672,20 +1770,16 @@ async function runEngine(
   return failed;
 }
 
-/**
- * Engines worth trying after `engineID`: the ones that need no credentials, and
- * any the user has already given keys to. "llm" is left out — falling back onto
- * a paid model without being asked is not a favour.
- */
+/** Runs without credentials, and without spending anything of the user's. */
+export function isFree(engine: Engine): boolean {
+  return engine.id !== "llm" && !requiredKeys(engine).length;
+}
+
+/** The other free engines, to try after `engineID`. */
 function fallbackOrder(engineID: string): string[] {
-  return ENGINES.filter(
-    (engine) =>
-      engine.id !== engineID &&
-      engine.id !== "llm" &&
-      engineReady(engine.id) &&
-      (!requiredKeys(engine).length ||
-        Object.keys(engineKeys(engine.id)).length > 0),
-  ).map((engine) => engine.id);
+  return ENGINES.filter((engine) => engine.id !== engineID && isFree(engine)).map(
+    (engine) => engine.id,
+  );
 }
 
 export const LANGUAGES: Array<{ code: string; label: string }> = [

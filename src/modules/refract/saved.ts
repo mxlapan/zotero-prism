@@ -31,6 +31,8 @@ export interface Block {
   unit?: string;
   /** this fragment's place in its unit */
   part?: number;
+  /** The engine that translated it, where that is not the translation's own. */
+  engine?: string;
 }
 
 export interface SavedTranslation {
@@ -41,6 +43,8 @@ export interface SavedTranslation {
   to: string;
   savedAt: number;
   pages: Array<[number, Block[]]>;
+  /** Paragraphs that could not be translated, without a translation. */
+  missing?: Array<[number, Block[]]>;
 }
 
 async function pathFor(item: Zotero.Item): Promise<string> {
@@ -82,21 +86,40 @@ export async function forgetTranslation(item: Zotero.Item) {
 /**
  * Carry hand edits over to a fresh translation of the same paper: a block
  * whose original text was edited before keeps the edited text, with the new
- * machine translation underneath for "restore".
+ * machine translation underneath for "restore". One that could not be translated
+ * this time (`missing`) is shown with its edit all the same.
  */
-export function carryEdits(pages: Map<number, Block[]>, previous: SavedTranslation | null) {
+export function carryEdits(
+  pages: Map<number, Block[]>,
+  previous: SavedTranslation | null,
+  missing: Map<number, Block[]> = new Map(),
+) {
   if (!previous) return 0;
-  const edits = new Map<string, string>();
+  const edits = new Map<string, Block>();
   for (const [, blocks] of previous.pages) {
     for (const block of blocks) {
-      if (block.machine !== undefined) edits.set(block.original, block.translated);
+      if (block.machine !== undefined) edits.set(block.original, block);
     }
   }
   if (!edits.size) return 0;
   let carried = 0;
+  for (const [page, blocks] of [...missing]) {
+    const left = blocks.filter((block) => {
+      const edited = edits.get(block.original);
+      if (!edited) return true;
+      pages.set(page, [
+        ...(pages.get(page) || []),
+        { ...block, translated: edited.translated, machine: edited.machine },
+      ]);
+      carried++;
+      return false;
+    });
+    if (left.length) missing.set(page, left);
+    else missing.delete(page);
+  }
   for (const blocks of pages.values()) {
     for (const block of blocks) {
-      const edited = edits.get(block.original);
+      const edited = edits.get(block.original)?.translated;
       if (edited === undefined || edited === block.translated) continue;
       block.machine = block.translated;
       block.translated = edited;
