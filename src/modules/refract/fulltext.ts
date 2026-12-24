@@ -1314,6 +1314,7 @@ function changeFormulaMarks(reader: any, overlay: Overlay, mark?: FormulaMark) {
     const other = overlayFor(current);
     if (other?.itemID !== overlay.itemID || other.fingerprint !== overlay.fingerprint) continue;
     other.formulaMarks = marks;
+    other.notePlan = undefined; // a note may have to move to or from this block
     restyleReader(current);
   }
   const text = mark
@@ -1689,8 +1690,16 @@ function notesFor(overlay: Overlay): NotePlan | null {
   return overlay.notePlan;
 }
 
+/**
+ * The translation as it is read, top to bottom. Blocks marked as formulas are
+ * not shown, so a term's first appearance is never in one of them.
+ */
 function blocksInOrder(overlay: Overlay): Block[] {
-  return [...overlay.pages.entries()].sort((a, b) => a[0] - b[0]).flatMap(([, blocks]) => blocks);
+  return [...overlay.pages.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .flatMap(([page, blocks]) =>
+      blocks.filter((block) => !markedFormula(overlay.formulaMarks, page, block.box)),
+    );
 }
 
 /** Whether the open translation shows its notes, has none yet, or has them switched off. */

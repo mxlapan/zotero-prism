@@ -1,6 +1,6 @@
 /** Reader events can arrive through a wrapper before PDF.js has built its pages. */
 import assert from "node:assert/strict";
-import { hasOverlay, restoreReader } from "../src/modules/refract/fulltext";
+import { formulaActions, hasOverlay, restoreReader, toggleNotes } from "../src/modules/refract/fulltext";
 import { linkScroll } from "../src/modules/refract/scroll";
 import { formulaKey, markedFormula, readFormulaMarks, writeFormulaMarks } from "../src/modules/refract/formulaMarks";
 
@@ -168,4 +168,48 @@ function checkScroll() {
   assert.equal(await openedWith(false, "vertical"), "vertical");
   assert.equal(await openedWith(true, "horizontal"), "horizontal");
   console.log("PASS  the comparison is opened by preference, and an open split is never closed or replaced");
+
+  /* A model that translates each numbered block and explains one term. */
+  const requests: string[] = [];
+  Object.assign(Zotero, {
+    HTTP: {
+      request: async (_method: string, _url: string, options: any) => {
+        const content = JSON.parse(options.body).messages.at(-1).content as string;
+        requests.push(content);
+        const blocks = [...content.matchAll(/<<(\d+)>>\n([^\n]+)/g)];
+        const answer = blocks.length
+          ? blocks.map((block) => `<<${block[1]}>>\n译${block[2]}`).join("\n")
+          : '[{"source":"priming effect","target":"激发效应","note":"说明"}]';
+        const body = JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: answer } }] });
+        return { status: 200, responseText: body, response: body };
+      },
+    },
+  });
+  const line = { createLine: () => line, changeLine: () => line, show: () => line, startCloseTimer() {} };
+  (globalThis as any).ztoolkit = { ProgressWindow: function () { return line; } };
+  for (const [name, value] of Object.entries({
+    "lens.apiKey": "k", "lens.baseURL": "https://relay.example", "lens.model": "m", "refract.engine": "llm",
+  })) prefs.set(`extensions.zotero.prism.${name}`, value);
+  Zotero.Reader._readers = [reader] as any;
+
+  /* Term notes go to a block that is shown. */
+  const at = (bottom: number) => [72, bottom, 300, bottom + 24] as [number, number, number, number];
+  const shown = (original: string, translated: string, bottom: number) =>
+    ({ box: at(bottom), lines: [at(bottom)], original, translated, fontSize: 10, kind: "body" });
+  saved.pages = [[0, [
+    shown("P = priming effect / C", "P = 激发效应 / C", 600),
+    shown("The priming effect matters.", "激发效应很重要。", 500),
+  ]]] as any;
+  overlays.clear();
+  await restoreReader(reader);
+  const overlay = overlays.get("tab");
+  overlay.notePlan = {};
+  formulaActions(reader, { page: 0, index: 0 })[0].run();
+  assert.equal(overlay.formulaMarks.length, 1);
+  assert.equal(overlay.notePlan, undefined);
+  await toggleNotes(reader);
+  assert.equal(overlay.notes.length, 1);
+  assert.ok(requests.at(-1)!.includes("The priming effect matters."));
+  assert.ok(!requests.at(-1)!.includes("P = "));
+  console.log("PASS  term notes leave out the blocks marked as formulas");
 })();
