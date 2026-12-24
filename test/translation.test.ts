@@ -1,10 +1,21 @@
 /**
- * GitHub #5: request parameters a model refuses, and what an AI translation is
- * made of when something goes wrong.
+ * GitHub #5: request parameters a model refuses, what an AI translation is
+ * made of when something goes wrong, and paragraphs cut by a column break in
+ * any script.
  */
 import { classifyHTTP, HTTPError } from "../src/utils/http";
 import { chat, lowReasoning, refusedField, testConnection } from "../src/modules/lens/provider";
 import { cacheKey, ENGINES, isFree, translateBatch } from "../src/modules/refract/engines";
+import {
+  assembleUnits,
+  flowsInto,
+  joinContinuation,
+  runsFromTextContent,
+  toLines,
+  toParagraphs,
+  type Paragraph,
+  type Placed,
+} from "../src/modules/refract/layout";
 import { carryEdits, type Block } from "../src/modules/refract/saved";
 import { missingCount, translateMissing } from "../src/modules/refract/fulltext";
 
@@ -41,11 +52,74 @@ ok("Claude 5: a lower effort", reasoning("anthropic", "https://api.anthropic.com
 ok("Claude 4 and 3: nothing", lowReasoning("anthropic", "", "claude-opus-4-5-20251101") === null && lowReasoning("anthropic", "", "claude-3-5-sonnet-20241022") === null);
 ok("unknown model: nothing", lowReasoning("openai", "https://relay.example", "some-model") === null);
 
+/* ---- joining across a column break ---- */
+const para = (text: string, lines: Array<[number, number, number]>, extra: Partial<Paragraph> = {}): Paragraph => ({
+  text,
+  box: [Math.min(...lines.map((l) => l[0])), lines[lines.length - 1][2], Math.max(...lines.map((l) => l[0] + l[1])), lines[0][2] + 10],
+  fontSize: 10,
+  kind: "body",
+  lines: lines.map(([x, width, y]) => ({ text: "", x, y, width, height: 10, runs: [], column: x > 300 ? 1 : 0 })),
+  ...extra,
+});
+const at = (page: number, paragraph: Paragraph): Placed => ({ page, paragraph });
+/** left column full to its edge at the bottom of the page */
+const left = (text: string, last = 240, extra: Partial<Paragraph> = {}) =>
+  para(text, [[60, 230, 200], [50, 240, 186], [50, 240, 172], [50, last, 158]], extra);
+/** top of the right column; `indent` moves its first line in */
+const right = (text: string, indent = 0, extra: Partial<Paragraph> = {}) =>
+  para(text, [[310 + indent, 240 - indent, 700], [310, 240, 686], [310, 240, 672], [310, 90, 658]], extra);
+const joined = (...list: Placed[]) => assembleUnits(list).map((unit) => unit.parts.join("+")).join(" ");
+
+const jaA = "本研究では、森林生態系における炭素循環の動態を明らかにするため、長期観測データを用いて土壌呼吸と気温との関係を解析し、その結果に基";
+const jaB = "づいて将来の気候変動が炭素収支に与える影響を評価した。";
+ok("Japanese joins", joined(at(0, left(jaA)), at(0, right(jaB))) === "0+1");
+ok("without a space", assembleUnits([at(0, left(jaA)), at(0, right(jaB))])[0].text === jaA + jaB);
+ok("Korean joins, with a space", assembleUnits([at(0, left("토양 호흡과 기온의 관계를")), at(1, para("분석하였다.", [[50, 80, 700]], { kind: "short" }))])[0].text === "토양 호흡과 기온의 관계를 분석하였다.");
+ok("English before a name joins", joined(at(0, left("The method we compare against was first proposed by")), at(0, right("Smith et al. and later extended."))) === "0+1");
+ok("a finished sentence does not", joined(at(0, left("これを解析した。")), at(0, right(jaB))) === "0 1");
+ok("nor one ending in a citation", joined(at(0, left("Soils respond to warming.[12, 14]")), at(0, right("Forests store carbon."))) === "0 1");
+ok("an indented start is a new paragraph", joined(at(0, left(jaA)), at(0, right(jaB, 10))) === "0 1");
+ok("a last line that stops short ends the paragraph", joined(at(0, left("表の見出しなどの短い行", 120)), at(0, right(jaB))) === "0 1");
+ok("a numbered item starts afresh", joined(at(0, left(jaA)), at(0, right("• 気温の影響を評価した。"))) === "0 1");
+ok("another size of type is another text", joined(at(0, left(jaA)), at(0, right(jaB, 0, { fontSize: 8 }))) === "0 1");
+ok("a caption in between is passed over", joined(at(0, left(jaA)), at(1, right("図 1 調査地の位置", 0, { kind: "caption" })), at(1, right(jaB))) === "0+2 1");
+{
+  const caption = at(1, right("図 1 調査地の位置と", 0, { kind: "caption", fontSize: 9 }));
+  const tail = at(1, right("観測期間を示す地図である", 0, { fontSize: 9 }));
+  ok("so is its second line, which joins nothing", joined(at(0, left(jaA)), caption, tail, at(1, right(jaB))) === "0+3 1 2", joined(at(0, left(jaA)), caption, tail, at(1, right(jaB))));
+  const row = right("Vinyals (2014) WSJ only 88.3");
+  row.lines[0].cells = 3;
+  ok("a table row does not continue a sentence", joined(at(0, left("We used a beam of three. During inference, we")), at(1, row)) === "0 1");
+  ok("nor does a numbered heading", joined(at(0, left(jaA)), at(0, right("2.2.3 コンパラブル性の利用"))) === "0 1" && joined(at(0, left(jaA)), at(0, right("3 実験の設定"))) === "0 1");
+  ok("nor does a label in a figure", joined(at(0, left("We train a left-to-right language model")), at(0, right("BERT BERT", 0, { kind: "short" }))) === "0 1");
+  ok("a number that goes on from the line before does", joined(at(0, left("実験で用いたコーパスの統計と効果確認の結果を表")), at(0, right("2 に示す。"))) === "0+1");
+}
+ok("a heading in between is not", joined(at(0, left(jaA)), at(1, right("結果", 0, { kind: "heading" })), at(1, right(jaB))) === "0 1 2");
+{
+  const upper = left(jaA);
+  const lower = para(jaB, [[50, 240, 130], [50, 240, 116]]);
+  ok("paragraphs of one column stay apart", !flowsInto(at(0, upper), at(0, lower), [at(0, upper), at(0, lower)]));
+  const full = para(jaA, [[50, 240, 700], [50, 240, 60]]);
+  const beside = para(jaB, [[310, 240, 700], [310, 240, 60]]);
+  ok("two columns of the same height join", flowsInto(at(0, full), at(0, beside), [at(0, full), at(0, beside)]));
+}
+ok("lower case still joins as before", joined(at(0, left("The results of the scheduling algorithm are compared with", 100)), at(0, right("those of the manual schedule.", 10))) === "0+1");
+
+const items = ["本研究では、森林生態系における炭素循環の動", "態を明らかにするため、長期観測データを用い", "て土壌呼吸と気温との関係を解析した結果を示"].map(
+  (str, i) => ({ str, transform: [10, 0, 0, 10, 60, 600 - i * 14], width: 210, height: 10 }),
+);
+const lines = toParagraphs(toLines(runsFromTextContent({ items }), 612), 612);
+ok("no spaces at Japanese line ends", lines.length === 1 && !/\s/.test(lines[0].text), JSON.stringify(lines.map((p) => p.text)));
+ok("a space between scripts stays", joinContinuation("解析には", "CNN を用いた") === "解析には CNN を用いた");
+
 const block = (original: string, translated: string, extra: Partial<Block> = {}): Block => ({
   box: [0, 0, 1, 1], lines: [], original, translated, fontSize: 10, kind: "body", ...extra,
 });
-/* ---- hand edits survive a failed paragraph ---- */
+/* ---- hand edits survive a failed paragraph, and the change in how Japanese lines are read ---- */
 {
+  const fresh = new Map([[0, [block("炭素循環の動態を", "机器")]]]);
+  const count = carryEdits(fresh, { version: 1, fingerprint: "", engine: "llm", to: "zh-CN", savedAt: 0, pages: [[0, [block("炭素循環の動 態を", "手改", { machine: "旧" })]]] });
+  ok("edits are found again without the spaces", count === 1 && fresh.get(0)![0].translated === "手改");
   const pages = new Map<number, Block[]>();
   const missing = new Map([[2, [block("Edited.", ""), block("Not edited.", "")]]]);
   carryEdits(pages, { version: 1, fingerprint: "", engine: "llm", to: "zh-CN", savedAt: 0, pages: [[2, [block("Edited.", "手改", { machine: "旧" })]]] }, missing);

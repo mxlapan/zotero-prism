@@ -949,6 +949,19 @@ function rightEdges(lines: Line[]): (line: Line) => number {
   };
 }
 
+const CJK_LAST = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uff60\u{20000}-\u{3ffff}]$/u;
+const CJK_FIRST = /^[\u2e80-\u9fff\uf900-\ufaff\uff00-\uff60\u{20000}-\u{3ffff}]/u;
+
+/**
+ * Whether two pieces of text broken by a line end belong together without a
+ * space. Chinese and Japanese break anywhere, inside words included; a space
+ * put there reached the engine as part of the text ("動 態"). Korean writes
+ * spaces between words and is not covered.
+ */
+function unspaced(before: string, after: string): boolean {
+  return CJK_LAST.test(before) && CJK_FIRST.test(after);
+}
+
 function mergeLineText(lines: Line[]): string {
   let text = "";
   for (const line of lines) {
@@ -960,7 +973,7 @@ function mergeLineText(lines: Line[]): string {
     if (/-$/.test(text) && /^[a-z]/.test(piece)) {
       text = `${text.slice(0, -1)}${piece}`;
     } else {
-      text += ` ${piece}`;
+      text += unspaced(text, piece) ? piece : ` ${piece}`;
     }
   }
   return text.replace(/\s+/g, " ").trim();
@@ -1148,7 +1161,163 @@ export function joinContinuation(first: string, second: string): string {
   const a = first.trim();
   const b = second.trim();
   if (/[-‐]$/.test(a) && /^[a-z]/.test(b)) return `${a.slice(0, -1)}${b}`;
-  return `${a} ${b}`;
+  return unspaced(a, b) ? `${a}${b}` : `${a} ${b}`;
+}
+
+/** A paragraph and the page it is on. */
+export interface Placed {
+  page: number;
+  paragraph: Paragraph;
+}
+
+/** What is translated as one text: a paragraph, or the fragments of a cut one. */
+export interface TextUnit {
+  text: string;
+  /** indices into the list the unit was built from, in reading order */
+  parts: number[];
+}
+
+/**
+ * The end of a sentence, allowing for closing quotes and brackets and for a
+ * citation after the full stop: "…。」", "…growth.[12]", "…growth.12".
+ */
+const STOPS =
+  /[.!?。！？…:：]["'”’)\]」』）】〕]*(\s*\[[\d,;\s–-]+\]|(?<=\p{L}\.)\d{1,3}([,–-]\d{1,3})*)?\s*$/u;
+
+/** The text edges of the column a paragraph sits in. */
+function columnEdges(at: Placed, all: Placed[]): { left: number; right: number } {
+  const own = at.paragraph.lines[0];
+  const lines = all
+    .filter((other) => other.page === at.page && isProse(other.paragraph))
+    .flatMap((other) => other.paragraph.lines)
+    .filter((line) => (line.column ?? 0) === (own.column ?? 0) && overlap(line, own) >= 0.55);
+  const lefts = lines.map((line) => line.x).sort((a, b) => a - b);
+  const rights = lines.map((line) => line.x + line.width).sort((a, b) => a - b);
+  // Not the extremes: one line pushed out by a formula would move the edge.
+  return {
+    left: lefts[Math.floor((lefts.length - 1) * 0.1)],
+    right: rights[Math.ceil((rights.length - 1) * 0.9)],
+  };
+}
+
+/** Running text; "short" is a line or a tail too short to be sure of. */
+function isProse(paragraph: Paragraph): boolean {
+  return paragraph.kind === "body" || paragraph.kind === "short";
+}
+
+/** "2.2.3 コンパラブル性", "3 実験" — but not "2 に示す", which goes on from "表". */
+const CJK_HEADING = /^\d+(?:(?:\.\d+)+\.?\s|\.?\s+[\p{Script=Han}\p{Script=Katakana}])/u;
+
+/** Type sizes come from the file, so a caption a point smaller is told apart. */
+function sameSize(a: number, b: number): boolean {
+  return Math.abs(a - b) <= Math.max(a, b) * 0.06;
+}
+
+/** A table row that was not recognised as one: three or more pieces on its line. */
+function inCells(line: Line): boolean {
+  return (line.cells ?? 1) >= 3;
+}
+
+/**
+ * Does the first fragment run on into the second, across a column or a page
+ * break, going by how they are set?
+ *
+ * `continuesInto` reads it off the text — a lower-case start, a hyphen — which
+ * says nothing in Japanese, Chinese or Korean, and misses an English fragment
+ * that starts with a name or a number. On the page every script shows it the
+ * same way: the text reaches the end of a column without finishing its
+ * sentence, its last line is full, and the next column starts without an
+ * indent.
+ */
+export function flowsInto(first: Placed, second: Placed, all: Placed[]): boolean {
+  const a = first.paragraph;
+  const b = second.paragraph;
+  if (!a.lines.length || !b.lines.length) return false;
+  // Below it in the same column, they were set apart on purpose.
+  const nextColumn = second.page !== first.page || b.box[3] > (a.box[1] + a.box[3]) / 2;
+  if (!nextColumn || !sameSize(a.fontSize, b.fontSize)) return false;
+  // `lines` runs top to bottom.
+  const last = a.lines[a.lines.length - 1];
+  if (inCells(last) || inCells(b.lines[0])) return false;
+  if (STOPS.test(a.text)) return false;
+  // Labels in a figure are short too. A few words of Latin text never fill a
+  // line, and the tail of a paragraph ends its sentence.
+  if (a.kind === "short" && !CJK_LAST.test(a.text)) return false;
+  if (b.kind === "short" && !STOPS.test(b.text)) return false;
+  if (LIST_MARKER.test(b.text) || SECTION_HEADING.test(b.text) || CJK_HEADING.test(b.text)) return false;
+  if (continuesInto(a.text, b.text)) return true;
+
+  const size = Math.max(a.fontSize, b.fontSize);
+  if (last.x + last.width < columnEdges(first, all).right - size * 2) return false;
+  return b.lines[0].x - columnEdges(second, all).left <= size * 0.5;
+}
+
+/** The size most of the running text is set in. */
+function textSize(all: Placed[]): number {
+  const weight = new Map<number, number>();
+  for (const { paragraph } of all) {
+    if (paragraph.kind !== "body") continue;
+    const size = Math.round(paragraph.fontSize * 2) / 2;
+    weight.set(size, (weight.get(size) ?? 0) + paragraph.text.length);
+  }
+  return [...weight].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
+}
+
+/** What can sit between the two halves of a paragraph: the top of a page is where figures go. */
+const FLOATS = new Set<Paragraph["kind"]>(["caption", "furniture", "tabular"]);
+
+/**
+ * Put paragraphs cut by a column or a page break back together, so that each
+ * request is a whole number of sentences. `flat` is in reading order.
+ */
+export function assembleUnits(flat: Placed[]): TextUnit[] {
+  const units: TextUnit[] = [];
+  const size = textSize(flat);
+  /** the unit of the entry just before, if that was a body paragraph */
+  let last: TextUnit | null = null;
+  /** the unit the running text has got to; figures and tables do not end it */
+  let open: TextUnit | null = null;
+  flat.forEach((entry, index) => {
+    const { paragraph } = entry;
+    const end = (unit: TextUnit) => flat[unit.parts[unit.parts.length - 1]];
+    const float =
+      FLOATS.has(paragraph.kind) ||
+      // the second line of a caption, a footnote, a row of a table
+      (isProse(paragraph) &&
+        (!sameSize(paragraph.fontSize, size) || paragraph.lines.slice(0, 1).some(inCells)));
+
+    let into: TextUnit | null = null;
+    if (
+      last &&
+      last.parts.length < 3 &&
+      paragraph.kind === "body" &&
+      entry.page - end(last).page <= 1 &&
+      continuesInto(last.text, paragraph.text)
+    ) {
+      into = last;
+    } else if (
+      open &&
+      open.parts.length < 3 &&
+      isProse(paragraph) &&
+      !float &&
+      // One page further than the next, for a page taken up by a figure.
+      entry.page - end(open).page <= 2 &&
+      flowsInto(end(open), entry, flat)
+    ) {
+      into = open;
+    }
+
+    if (into) {
+      into.text = joinContinuation(into.text, paragraph.text);
+      into.parts.push(index);
+    } else {
+      into = { text: paragraph.text, parts: [index] };
+      units.push(into);
+      if (!float) open = isProse(paragraph) ? into : null;
+    }
+    last = paragraph.kind === "body" ? into : null;
+  });
+  return units;
 }
 
 /**

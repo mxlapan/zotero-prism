@@ -95,17 +95,19 @@ export function carryEdits(
   missing: Map<number, Block[]> = new Map(),
 ) {
   if (!previous) return 0;
+  // Chinese and Japanese text used to be read with a space at every line end.
+  const key = (block: Block) => block.original.replace(/\s+/g, "");
   const edits = new Map<string, Block>();
   for (const [, blocks] of previous.pages) {
     for (const block of blocks) {
-      if (block.machine !== undefined) edits.set(block.original, block);
+      if (block.machine !== undefined) edits.set(key(block), block);
     }
   }
   if (!edits.size) return 0;
   let carried = 0;
   for (const [page, blocks] of [...missing]) {
     const left = blocks.filter((block) => {
-      const edited = edits.get(block.original);
+      const edited = edits.get(key(block));
       if (!edited) return true;
       pages.set(page, [
         ...(pages.get(page) || []),
@@ -119,7 +121,7 @@ export function carryEdits(
   }
   for (const blocks of pages.values()) {
     for (const block of blocks) {
-      const edited = edits.get(block.original)?.translated;
+      const edited = edits.get(key(block))?.translated;
       if (edited === undefined || edited === block.translated) continue;
       block.machine = block.translated;
       block.translated = edited;

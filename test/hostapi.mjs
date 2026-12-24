@@ -252,7 +252,10 @@ ok(
 );
 ok(
   "paragraphs cut by a column break are rejoined before translating",
-  /continuesInto/.test(refract) && /joinContinuation/.test(refract) && /splitAcross/.test(refract),
+  // the overlay and the bilingual note, which used to skip this
+  [...refract.matchAll(/assembleUnits\(flat\)/g)].length === 2 &&
+    /joinContinuation/.test(refract) &&
+    /splitAcross/.test(refract),
 );
 ok(
   "and the page is walked in reading order",

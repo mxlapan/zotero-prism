@@ -14,7 +14,7 @@ import { bi } from "../../utils/locale";
 import { engineByID, translateBatch } from "./engines";
 import { activeTerms, termSignature, termsIn } from "./glossary";
 import {
-  continuesInto,
+  assembleUnits,
   flowIntoLines,
   joinContinuation,
   readingOrder,
@@ -24,6 +24,7 @@ import {
   toLines,
   toParagraphs,
   type Paragraph,
+  type Placed,
 } from "./layout";
 import { contrast, inkFrom, parseHex, type Ink, type RGB } from "./ink";
 import { locateQuote, mapToTranslation, runsOf, type Mark } from "./marks";
@@ -300,12 +301,7 @@ export async function translateReader(
 
     /* Reading order, so a paragraph cut by a column or a page break can be put
        back together before it is sent anywhere. */
-    const flat: Array<{ page: number; paragraph: Paragraph }> = [];
-    for (const [page, list] of [...paragraphs.entries()].sort((a, b) => a[0] - b[0])) {
-      for (const paragraph of readingOrder(list, pageWidths.get(page) || 612)) {
-        flat.push({ page, paragraph });
-      }
-    }
+    const flat = inReadingOrder(paragraphs, pageWidths);
     if (!flat.length) {
       progress.changeLine({
         text: bi("No translatable text found.", "没有找到可翻译的文本。"),
@@ -316,25 +312,7 @@ export async function translateReader(
     }
 
     /* One request per sentence-complete unit, which may span two fragments. */
-    const units: Array<{ text: string; parts: number[] }> = [];
-    flat.forEach((entry, index) => {
-      const open = units[units.length - 1];
-      const previous = open ? flat[open.parts[open.parts.length - 1]] : null;
-      if (
-        open &&
-        previous &&
-        open.parts.length < 3 &&
-        previous.paragraph.kind === "body" &&
-        entry.paragraph.kind === "body" &&
-        entry.page - previous.page <= 1 &&
-        continuesInto(open.text, entry.paragraph.text)
-      ) {
-        open.text = joinContinuation(open.text, entry.paragraph.text);
-        open.parts.push(index);
-        return;
-      }
-      units.push({ text: entry.paragraph.text, parts: [index] });
-    });
+    const units = assembleUnits(flat);
 
     let incomplete = 0;
     let reason = "";
@@ -435,6 +413,15 @@ export async function translateReader(
     progress.startCloseTimer(6000);
     throw e;
   }
+}
+
+/** Every paragraph of the document, page by page and column by column. */
+function inReadingOrder(pages: Map<number, Paragraph[]>, widths: Map<number, number>): Placed[] {
+  return [...pages.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .flatMap(([page, list]) =>
+      readingOrder(list, widths.get(page) || 612).map((paragraph) => ({ page, paragraph })),
+    );
 }
 
 /**
@@ -1836,12 +1823,9 @@ export async function translateToNote(
     (done, total) => progress.changeLine({ progress: (done / total) * 30 }),
     () => false,
   );
-  const flat: Array<{ page: number; paragraph: Paragraph }> = [];
-  for (const [page, list] of [...paragraphs.entries()].sort((a, b) => a[0] - b[0])) {
-    for (const paragraph of readingOrder(list, widths.get(page) || 612)) {
-      flat.push({ page, paragraph });
-    }
-  }
+  const flat = inReadingOrder(paragraphs, widths);
+  // A paragraph cut by a page break is one entry, under the page it starts on.
+  const units = assembleUnits(flat);
 
   if (!flat.length) {
     progress.changeLine({ text: bi("This PDF has no text to extract.", "这份 PDF 中没有可提取的文字。"), type: "fail" });
@@ -1852,7 +1836,7 @@ export async function translateToNote(
   let translated: string[];
   try {
     translated = await translateBatch(
-      flat.map((entry) => entry.paragraph.text),
+      units.map((unit) => unit.text),
       {
         onIncomplete: (missing) => {
           incomplete = missing;
@@ -1874,7 +1858,8 @@ export async function translateToNote(
     )}</h2>`,
   ];
   let lastPage = -1;
-  flat.forEach((entry, index) => {
+  units.forEach((unit, index) => {
+    const entry = flat[unit.parts[0]];
     const page = entry.page + 1;
     const link = `zotero://open-pdf/library/items/${attachment.key}?page=${page}`;
     if (entry.page !== lastPage) {
@@ -1884,8 +1869,8 @@ export async function translateToNote(
     /* Each pair carries its own link back into the PDF, so a sentence quoted
        out of this note still knows which page it came from. */
     for (const [source, target] of alignPairs(
-      entry.paragraph.text,
-      translated[index] || entry.paragraph.text,
+      unit.text,
+      translated[index] || unit.text,
     )) {
       parts.push(
         `<p>${escapeHTML(target)} <sub><a href="${link}">p.${page}</a></sub></p>`,
